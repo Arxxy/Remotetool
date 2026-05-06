@@ -1,0 +1,2571 @@
+-- RemoteScanner_v8.lua
+-- Remote Scanner — Logger · Blocker · Replayer · Discovery · Editor
+-- Paste directly into Delta and execute
+
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local LocalPlayer      = Players.LocalPlayer
+local PlayerGui        = LocalPlayer:WaitForChild("PlayerGui")
+
+-- ─────────────────────────────────────────────
+--  PALETTE
+-- ─────────────────────────────────────────────
+local C = {
+	BG       = Color3.fromRGB(10,  12,  18),
+	PANEL    = Color3.fromRGB(15,  19,  30),
+	CARD     = Color3.fromRGB(20,  26,  40),
+	BORDER   = Color3.fromRGB(35,  45,  68),
+	ACCENT   = Color3.fromRGB(0,   210, 130),
+	RED      = Color3.fromRGB(220, 60,  70),
+	RED_BG   = Color3.fromRGB(50,  15,  18),
+	YELLOW   = Color3.fromRGB(245, 185, 30),
+	YELLOW_BG= Color3.fromRGB(38,  30,  8),
+	BLUE     = Color3.fromRGB(60,  145, 255),
+	BLUE_BG  = Color3.fromRGB(15,  45,  80),
+	PURPLE   = Color3.fromRGB(155, 90,  255),
+	PURPLE_BG= Color3.fromRGB(38,  22,  65),
+	ORANGE   = Color3.fromRGB(255, 140, 40),
+	ORANGE_BG= Color3.fromRGB(50,  28,  8),
+	TEXT     = Color3.fromRGB(210, 225, 245),
+	DIM      = Color3.fromRGB(85,  105, 140),
+}
+
+-- ─────────────────────────────────────────────
+--  ARG SERIALIZER
+-- ─────────────────────────────────────────────
+local function serialize(val, depth)
+	depth = depth or 0
+	if depth > 2 then return "..." end
+	local t = typeof(val)
+	if t == "nil"      then return "nil"
+	elseif t == "string"  then
+		local s = val:sub(1, 28)
+		return '"' .. s .. (val:len() > 28 and '..."' or '"')
+	elseif t == "number"  then
+		return tostring(math.floor(val * 100 + 0.5) / 100)
+	elseif t == "boolean" then return tostring(val)
+	elseif t == "Vector3" then
+		return ("V3(%.1f,%.1f,%.1f)"):format(val.X, val.Y, val.Z)
+	elseif t == "Vector2" then
+		return ("V2(%.1f,%.1f)"):format(val.X, val.Y)
+	elseif t == "CFrame"  then
+		local p = val.Position
+		return ("CF(%.1f,%.1f,%.1f)"):format(p.X, p.Y, p.Z)
+	elseif t == "Instance" then
+		return val:GetFullName()
+	elseif t == "table"   then
+		local parts, n = {}, 0
+		for k, v in pairs(val) do
+			n += 1
+			if n > 4 then table.insert(parts, "..."); break end
+			table.insert(parts, tostring(k) .. "=" .. serialize(v, depth + 1))
+		end
+		return "{" .. table.concat(parts, ", ") .. "}"
+	elseif t == "EnumItem" then return tostring(val)
+	elseif t == "Color3"   then
+		return ("RGB(%d,%d,%d)"):format(val.R*255, val.G*255, val.B*255)
+	else return t end
+end
+
+local function serializeArgs(args)
+	if #args == 0 then return "∅ no args" end
+	local parts = {}
+	for _, v in ipairs(args) do
+		table.insert(parts, serialize(v))
+	end
+	return table.concat(parts, ",  ")
+end
+
+-- ─────────────────────────────────────────────
+--  ARG PARSER  (text → Roblox values)
+-- ─────────────────────────────────────────────
+local function parseArg(s)
+	s = s:match("^%s*(.-)%s*$") -- trim
+	if s == "nil"   then return nil
+	elseif s == "true"  then return true
+	elseif s == "false" then return false
+	end
+
+	-- Number
+	local n = tonumber(s)
+	if n then return n end
+
+	-- Vector3: V3(x,y,z) or Vector3.new(x,y,z)
+	local x,y,z = s:match("V3%(([^,]+),([^,]+),([^,%)]+)%)")
+	if not x then x,y,z = s:match("Vector3%.new%(([^,]+),([^,]+),([^,%)]+)%)") end
+	if x then return Vector3.new(tonumber(x), tonumber(y), tonumber(z)) end
+
+	-- Vector2: V2(x,y)
+	local vx,vy = s:match("V2%(([^,]+),([^,]+)%)")
+	if vx then return Vector2.new(tonumber(vx), tonumber(vy)) end
+
+	-- CFrame: CF(x,y,z)
+	local cx,cy,cz = s:match("CF%(([^,]+),([^,]+),([^,%)]+)%)")
+	if cx then return CFrame.new(tonumber(cx), tonumber(cy), tonumber(cz)) end
+
+	-- Instance path
+	if s:find("%.") or s:find("game") then
+		local ok, inst = pcall(function()
+			local parts = s:split(".")
+			local cur = game
+			for i = 2, #parts do
+				cur = cur:FindFirstChild(parts[i]) or cur[parts[i]]
+			end
+			return cur
+		end)
+		if ok and typeof(inst) == "Instance" then return inst end
+	end
+
+	-- Color3: RGB(r,g,b)
+	local r,g,b = s:match("RGB%(([^,]+),([^,]+),([^,%)]+)%)")
+	if r then return Color3.fromRGB(tonumber(r), tonumber(g), tonumber(b)) end
+
+	-- String (strip quotes if present)
+	if s:sub(1,1) == '"' then
+		return s:sub(2, s:sub(-1) == '"' and -2 or -1)
+	end
+
+	return s -- fallback: raw string
+end
+
+local function parseArgList(text)
+	-- Split on commas not inside parens/brackets/quotes
+	local args = {}
+	local depth, cur, inStr = 0, "", false
+	for i = 1, #text do
+		local ch = text:sub(i,i)
+		if ch == '"' then
+			inStr = not inStr
+			cur = cur .. ch
+		elseif not inStr and (ch == "(" or ch == "{" or ch == "[") then
+			depth += 1; cur = cur .. ch
+		elseif not inStr and (ch == ")" or ch == "}" or ch == "]") then
+			depth -= 1; cur = cur .. ch
+		elseif not inStr and ch == "," and depth == 0 then
+			local trimmed = cur:match("^%s*(.-)%s*$")
+			if trimmed ~= "" then table.insert(args, parseArg(trimmed)) end
+			cur = ""
+		else
+			cur = cur .. ch
+		end
+	end
+	local trimmed = cur:match("^%s*(.-)%s*$")
+	if trimmed ~= "" then table.insert(args, parseArg(trimmed)) end
+	return args
+end
+
+-- ─────────────────────────────────────────────
+--  REMOTE STATE
+-- ─────────────────────────────────────────────
+local remoteMap  = {}
+local remoteList = {}
+local replayFlag = false
+
+-- Editor state (shared, loaded when user pastes/selects a remote)
+local editorEntry = nil   -- currently loaded entry in Editor tab
+
+-- ─────────────────────────────────────────────
+--  GLOBAL FIRE MANAGER  (AntiLag / AntiSpam)
+-- ─────────────────────────────────────────────
+local FireManager = {
+	enabled        = false,   -- master toggle
+	maxFPS         = 20,      -- max fires per second
+	burstSize      = 5,       -- fires per burst before yield
+	burstDelay     = 0.05,    -- seconds between bursts
+	autoPause      = true,    -- pause on error spike
+	errorThreshold = 5,       -- consecutive errors before pause
+	pauseDuration  = 3,       -- seconds to pause after spike
+
+	-- runtime state
+	fireCount      = 0,       -- fires in current second
+	errorStreak    = 0,       -- consecutive errors
+	paused         = false,   -- currently paused
+	pauseUntil     = 0,       -- os.clock() resume time
+	totalFires     = 0,       -- session total
+	totalErrors    = 0,       -- session total errors
+	currentFPS     = 0,       -- live fires/sec
+	_bucket        = 0,       -- token bucket accumulator
+	_lastTick      = 0,       -- last bucket refill tick
+	_fpsWindow     = {},      -- ring buffer for fps calc
+}
+
+-- Token bucket: returns true if a fire is allowed, false if throttled
+local function fmCanFire()
+	if not FireManager.enabled then return true end
+
+	-- Check pause
+	if FireManager.paused then
+		if os.clock() >= FireManager.pauseUntil then
+			FireManager.paused     = false
+			FireManager.errorStreak= 0
+		else
+			antilagThrottled += 1
+			task.defer(antilagStats)
+			return false
+		end
+	end
+
+	-- Hard cap check
+	local maxFires = FireManager.maxFires or 0
+	if maxFires > 0 and antilagFireCount >= maxFires then
+		antilagCapped += 1
+		task.defer(antilagStats)
+		return false
+	end
+
+	-- Refill token bucket
+	local now  = os.clock()
+	local dt   = now - FireManager._lastTick
+	FireManager._lastTick  = now
+	FireManager._bucket    = math.min(
+		FireManager.maxFPS,
+		FireManager._bucket + dt * FireManager.maxFPS
+	)
+
+	if FireManager._bucket >= 1 then
+		FireManager._bucket -= 1
+		return true
+	end
+
+	antilagThrottled += 1
+	task.defer(antilagStats)
+	return false
+end
+
+local function fmRecordFire(success)
+	FireManager.totalFires += 1
+	antilagFireCount       += 1
+	-- FPS tracking (1-second sliding window)
+	local now = os.clock()
+	table.insert(FireManager._fpsWindow, now)
+	-- trim entries older than 1s
+	while FireManager._fpsWindow[1] and (now - FireManager._fpsWindow[1]) > 1 do
+		table.remove(FireManager._fpsWindow, 1)
+	end
+	FireManager.currentFPS = #FireManager._fpsWindow
+
+	if not success then
+		FireManager.totalErrors += 1
+		FireManager.errorStreak += 1
+		if FireManager.autoPause and FireManager.errorStreak >= FireManager.errorThreshold then
+			FireManager.paused     = true
+			FireManager.pauseUntil = os.clock() + FireManager.pauseDuration
+		end
+	else
+		FireManager.errorStreak = 0
+	end
+
+	task.defer(antilagStats)
+end
+
+-- ─────────────────────────────────────────────
+--  GUI HELPERS
+-- ─────────────────────────────────────────────
+local function corner(p, px)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, px or 6)
+	c.Parent = p
+end
+
+local function stroke(p, color, thick)
+	local s = Instance.new("UIStroke")
+	s.Color = color or C.BORDER
+	s.Thickness = thick or 1
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = p
+end
+
+local function pad(p, t, r, b, l)
+	local u = Instance.new("UIPadding")
+	u.PaddingTop    = UDim.new(0, t or 0)
+	u.PaddingRight  = UDim.new(0, r or 0)
+	u.PaddingBottom = UDim.new(0, b or 0)
+	u.PaddingLeft   = UDim.new(0, l or 0)
+	u.Parent = p
+end
+
+local function hlist(p, gap, ha, va)
+	local l = Instance.new("UIListLayout")
+	l.FillDirection       = Enum.FillDirection.Horizontal
+	l.HorizontalAlignment = ha or Enum.HorizontalAlignment.Left
+	l.VerticalAlignment   = va or Enum.VerticalAlignment.Center
+	l.Padding             = UDim.new(0, gap or 0)
+	l.SortOrder           = Enum.SortOrder.LayoutOrder
+	l.Parent = p
+end
+
+local function vlist(p, gap)
+	local l = Instance.new("UIListLayout")
+	l.FillDirection = Enum.FillDirection.Vertical
+	l.Padding       = UDim.new(0, gap or 0)
+	l.SortOrder     = Enum.SortOrder.LayoutOrder
+	l.Parent = p
+end
+
+local function mkframe(parent, bg, size, pos, anchor, z, order, clip, name)
+	local f = Instance.new("Frame")
+	f.BackgroundColor3      = bg or C.CARD
+	f.BackgroundTransparency= bg == nil and 1 or 0
+	f.BorderSizePixel       = 0
+	f.Size                  = size or UDim2.fromScale(1, 0)
+	f.Position              = pos    or UDim2.new(0,0,0,0)
+	f.AnchorPoint           = anchor or Vector2.new(0,0)
+	f.ZIndex                = z      or 2
+	f.LayoutOrder           = order  or 0
+	f.ClipsDescendants      = clip   or false
+	f.Name                  = name   or "Frame"
+	f.Parent                = parent
+	return f
+end
+
+local function mklbl(parent, text, size, color, bold, xalign, size2, pos, z, order, trunc)
+	local t = Instance.new("TextLabel")
+	t.BackgroundTransparency = 1
+	t.Text          = text or ""
+	t.TextSize      = size or 13
+	t.TextColor3    = color or C.TEXT
+	t.Font          = bold and Enum.Font.GothamBold or Enum.Font.Gotham
+	t.TextXAlignment= xalign or Enum.TextXAlignment.Left
+	t.TextYAlignment= Enum.TextYAlignment.Center
+	t.TextTruncate  = trunc and Enum.TextTruncate.AtEnd or Enum.TextTruncate.None
+	t.Size          = size2 or UDim2.new(1,0,0,18)
+	t.Position      = pos   or UDim2.new(0,0,0,0)
+	t.ZIndex        = z     or 2
+	t.LayoutOrder   = order or 0
+	t.Parent        = parent
+	return t
+end
+
+local function mkbtn(parent, text, bg, tcolor, size2, z, order, name)
+	local b = Instance.new("TextButton")
+	b.BackgroundColor3 = bg or C.CARD
+	b.BorderSizePixel  = 0
+	b.Text             = text or ""
+	b.TextSize         = 11
+	b.Font             = Enum.Font.GothamBold
+	b.TextColor3       = tcolor or C.TEXT
+	b.Size             = size2 or UDim2.fromOffset(60, 24)
+	b.AutoButtonColor  = false
+	b.ZIndex           = z     or 4
+	b.LayoutOrder      = order or 0
+	b.Name             = name  or "Btn"
+	b.Parent           = parent
+	return b
+end
+
+local function mkbox(parent, placeholder, text, size2, z, order, name)
+	local b = Instance.new("TextBox")
+	b.BackgroundColor3   = Color3.fromRGB(12, 16, 26)
+	b.BorderSizePixel    = 0
+	b.PlaceholderText    = placeholder or ""
+	b.PlaceholderColor3  = C.DIM
+	b.Text               = text or ""
+	b.TextSize           = 11
+	b.Font               = Enum.Font.Code
+	b.TextColor3         = C.TEXT
+	b.TextXAlignment     = Enum.TextXAlignment.Left
+	b.TextYAlignment     = Enum.TextYAlignment.Top
+	b.MultiLine          = true
+	b.ClearTextOnFocus   = false
+	b.TextWrapped        = true
+	b.Size               = size2 or UDim2.new(1, 0, 0, 32)
+	b.ZIndex             = z or 4
+	b.LayoutOrder        = order or 0
+	b.Name               = name or "TextBox"
+	b.Parent             = parent
+	corner(b, 5)
+	stroke(b, C.BORDER, 1)
+	pad(b, 5, 6, 5, 6)
+	return b
+end
+
+-- ─────────────────────────────────────────────
+--  CLEAN UP OLD GUI
+-- ─────────────────────────────────────────────
+local old = PlayerGui:FindFirstChild("RemoteScannerGui")
+if old then old:Destroy() end
+
+-- ─────────────────────────────────────────────
+--  ROOT
+-- ─────────────────────────────────────────────
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name           = "RemoteScannerGui"
+ScreenGui.ResetOnSpawn   = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.DisplayOrder   = 100
+ScreenGui.IgnoreGuiInset = false
+ScreenGui.Parent         = PlayerGui
+
+-- ─────────────────────────────────────────────
+--  FLOATING MINIMIZE ICON
+-- ─────────────────────────────────────────────
+local MinIcon = Instance.new("TextButton")
+MinIcon.Size               = UDim2.fromOffset(38, 38)
+MinIcon.Position           = UDim2.new(0, 12, 0.5, 0)
+MinIcon.AnchorPoint        = Vector2.new(0, 0.5)
+MinIcon.BackgroundColor3   = C.PANEL
+MinIcon.BorderSizePixel    = 0
+MinIcon.Text               = "📡"
+MinIcon.TextSize           = 18
+MinIcon.Font               = Enum.Font.GothamBold
+MinIcon.AutoButtonColor    = false
+MinIcon.ZIndex             = 10
+MinIcon.Visible            = false
+MinIcon.Name               = "MinIcon"
+MinIcon.Parent             = ScreenGui
+corner(MinIcon, 10)
+stroke(MinIcon, C.ACCENT, 1)
+
+do
+	local dragging, dragStart, startPos = false, nil, nil
+	MinIcon.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+			dragging  = true
+			dragStart = input.Position
+			startPos  = MinIcon.Position
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if not dragging then return end
+		if input.UserInputType == Enum.UserInputType.MouseMovement
+		or input.UserInputType == Enum.UserInputType.Touch then
+			local d = input.Position - dragStart
+			MinIcon.Position = UDim2.new(
+				startPos.X.Scale, startPos.X.Offset + d.X,
+				startPos.Y.Scale, startPos.Y.Offset + d.Y
+			)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+end
+
+-- ─────────────────────────────────────────────
+--  MAIN PANEL
+-- ─────────────────────────────────────────────
+local MainPanel = mkframe(ScreenGui, C.BG,
+	UDim2.new(0.92, 0, 0.86, 0),
+	UDim2.new(0.5, 0, 0.5, 0),
+	Vector2.new(0.5, 0.5),
+	2, 0, true, "MainPanel"
+)
+corner(MainPanel, 12)
+stroke(MainPanel, C.BORDER, 1)
+local sc = Instance.new("UISizeConstraint")
+sc.MaxSize = Vector2.new(440, 9999)
+sc.Parent  = MainPanel
+vlist(MainPanel, 0)
+
+-- ─────────────────────────────────────────────
+--  HEADER
+-- ─────────────────────────────────────────────
+local Header = mkframe(MainPanel, C.PANEL,
+	UDim2.new(1,0,0,46), nil, nil, 3, 1, false, "Header"
+)
+stroke(Header, C.BORDER, 1)
+pad(Header, 0, 12, 0, 14)
+
+local HLeft = mkframe(Header, nil, UDim2.new(0.6,0,1,0))
+hlist(HLeft, 8, nil, Enum.VerticalAlignment.Center)
+
+local DotOuter = mkframe(HLeft, Color3.fromRGB(16,48,30),
+	UDim2.fromOffset(16,16), nil, nil, 3
+)
+corner(DotOuter, 99)
+stroke(DotOuter, Color3.fromRGB(0,80,50), 1)
+local DotInner = mkframe(DotOuter, C.ACCENT,
+	UDim2.fromOffset(7,7),
+	UDim2.fromScale(0.5,0.5),
+	Vector2.new(0.5,0.5), 4
+)
+corner(DotInner, 99)
+
+local TitleLbl = mklbl(HLeft, "REMOTE SCANNER", 14, C.TEXT, true,
+	Enum.TextXAlignment.Left, UDim2.new(0,155,1,0))
+
+-- v6 tag
+local V4Badge = mkframe(HLeft, Color3.fromRGB(50,20,0), UDim2.fromOffset(26,15), nil, nil, 4)
+corner(V4Badge, 3)
+stroke(V4Badge, C.ORANGE, 1)
+mklbl(V4Badge, "v8", 9, C.ORANGE, true, Enum.TextXAlignment.Center, UDim2.fromScale(1,1), nil, 5)
+
+local HRight = mkframe(Header, nil,
+	UDim2.new(0.4,0,1,0), UDim2.new(0.6,0,0,0))
+hlist(HRight, 8, Enum.HorizontalAlignment.Right)
+
+local ClearBtn = mkbtn(HRight, "CLEAR", C.CARD, C.DIM,
+	UDim2.fromOffset(52, 24), 3, 1, "ClearBtn")
+corner(ClearBtn, 5)
+stroke(ClearBtn, C.BORDER, 1)
+
+local MinBtn = mkbtn(HRight, "─", C.CARD, C.DIM,
+	UDim2.fromOffset(26, 26), 3, 2, "MinBtn")
+corner(MinBtn, 5)
+stroke(MinBtn, C.BORDER, 1)
+
+local CloseBtn = mkbtn(HRight, "✕", C.CARD, C.DIM,
+	UDim2.fromOffset(26, 26), 3, 3, "CloseBtn")
+corner(CloseBtn, 5)
+
+CloseBtn.MouseButton1Click:Connect(function()
+	ScreenGui.Enabled = false
+end)
+
+MinBtn.MouseButton1Click:Connect(function()
+	MainPanel.Visible = false
+	MinIcon.Visible   = true
+end)
+
+MinIcon.MouseButton1Click:Connect(function()
+	MainPanel.Visible = true
+	MinIcon.Visible   = false
+end)
+
+-- ─────────────────────────────────────────────
+--  DRAG
+-- ─────────────────────────────────────────────
+do
+	local dragging, dragStart, startPos = false, nil, nil
+
+	Header.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+			dragging  = true
+			dragStart = input.Position
+			startPos  = MainPanel.Position
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if not dragging then return end
+		if input.UserInputType == Enum.UserInputType.MouseMovement
+		or input.UserInputType == Enum.UserInputType.Touch then
+			local d = input.Position - dragStart
+			MainPanel.Position = UDim2.new(
+				startPos.X.Scale, startPos.X.Offset + d.X,
+				startPos.Y.Scale, startPos.Y.Offset + d.Y
+			)
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+end
+
+-- ─────────────────────────────────────────────
+--  LIVE DOT BLINK
+-- ─────────────────────────────────────────────
+do
+	local a, up = 0, true
+	RunService.Heartbeat:Connect(function(dt)
+		a = up and math.min(1, a + dt*2.2) or math.max(0.1, a - dt*2.2)
+		if a >= 1 then up = false elseif a <= 0.1 then up = true end
+		DotInner.BackgroundTransparency = 1 - a
+	end)
+end
+
+-- ─────────────────────────────────────────────
+--  STATS BAR
+-- ─────────────────────────────────────────────
+local StatsBar = mkframe(MainPanel, C.PANEL,
+	UDim2.new(1,0,0,28), nil, nil, 3, 2
+)
+stroke(StatsBar, C.BORDER, 1)
+pad(StatsBar, 0, 14, 0, 14)
+hlist(StatsBar, 0, Enum.HorizontalAlignment.Left, Enum.VerticalAlignment.Center)
+
+local TotalLbl = mklbl(StatsBar, "0 remotes", 11, C.DIM, false,
+	Enum.TextXAlignment.Left, UDim2.new(0.33,0,1,0), nil, 3, 1)
+local BlockLbl = mklbl(StatsBar, "0 blocked", 11, C.RED, false,
+	Enum.TextXAlignment.Center, UDim2.new(0.34,0,1,0), nil, 3, 2)
+local CallLbl  = mklbl(StatsBar, "0 calls total", 11, C.DIM, false,
+	Enum.TextXAlignment.Right, UDim2.new(0.33,0,1,0), nil, 3, 3)
+
+local totalCalls = 0
+
+local function updateStats()
+	local blocked = 0
+	for _, e in ipairs(remoteList) do
+		if e.blocked then blocked += 1 end
+	end
+	TotalLbl.Text = #remoteList .. " remotes"
+	BlockLbl.Text = blocked .. " blocked"
+	CallLbl.Text  = totalCalls .. " calls"
+end
+
+-- ─────────────────────────────────────────────
+--  TAB BAR  (now 3 tabs)
+-- ─────────────────────────────────────────────
+local TabBar = mkframe(MainPanel, C.PANEL,
+	UDim2.new(1,0,0,32), nil, nil, 3, 3, false, "TabBar"
+)
+stroke(TabBar, C.BORDER, 1)
+pad(TabBar, 4, 10, 4, 10)
+hlist(TabBar, 5, Enum.HorizontalAlignment.Left, Enum.VerticalAlignment.Center)
+
+local LoggerTabBtn = mkbtn(TabBar, "⬤  LOGGER", C.ACCENT, C.BG,
+	UDim2.fromOffset(88, 24), 4, 1, "LoggerTab")
+corner(LoggerTabBtn, 5)
+
+local DiscTabBtn = mkbtn(TabBar, "⊕  DISCOVERY", C.CARD, C.DIM,
+	UDim2.fromOffset(100, 24), 4, 2, "DiscTab")
+corner(DiscTabBtn, 5)
+stroke(DiscTabBtn, C.BORDER, 1)
+
+local EditorTabBtn = mkbtn(TabBar, "✎  EDITOR", C.CARD, C.DIM,
+	UDim2.fromOffset(84, 24), 4, 3, "EditorTab")
+corner(EditorTabBtn, 5)
+stroke(EditorTabBtn, C.BORDER, 1)
+
+local MiscTabBtn = mkbtn(TabBar, "⚙  MISC", C.CARD, C.DIM,
+	UDim2.fromOffset(72, 24), 4, 4, "MiscTab")
+corner(MiscTabBtn, 5)
+stroke(MiscTabBtn, C.BORDER, 1)
+
+-- ─────────────────────────────────────────────
+--  BODY CONTAINER
+-- ─────────────────────────────────────────────
+local BodyWrap = mkframe(MainPanel, C.BG,
+	UDim2.new(1,0,1,-106), nil, nil, 2, 4, true, "BodyWrap"
+)
+
+-- ── LOGGER TAB ──────────────────────────────
+local LoggerView = mkframe(BodyWrap, C.BG,
+	UDim2.fromScale(1,1), nil, nil, 2, 0, true, "LoggerView"
+)
+
+local Scroll = Instance.new("ScrollingFrame")
+Scroll.Size                = UDim2.fromScale(1,1)
+Scroll.BackgroundColor3    = C.BG
+Scroll.BorderSizePixel     = 0
+Scroll.ScrollBarThickness  = 3
+Scroll.ScrollBarImageColor3= Color3.fromRGB(0,70,45)
+Scroll.CanvasSize          = UDim2.new(0,0,0,0)
+Scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+Scroll.ClipsDescendants    = true
+Scroll.ZIndex              = 2
+Scroll.Parent              = LoggerView
+pad(Scroll, 6, 8, 6, 8)
+vlist(Scroll, 5)
+
+-- ── DISCOVERY TAB ───────────────────────────
+local DiscView = mkframe(BodyWrap, C.BG,
+	UDim2.fromScale(1,1), nil, nil, 2, 0, true, "DiscView"
+)
+DiscView.Visible = false
+
+local DiscActionBar = mkframe(DiscView, C.PANEL,
+	UDim2.new(1,0,0,36), nil, nil, 3, 1, false, "DiscActionBar"
+)
+stroke(DiscActionBar, C.BORDER, 1)
+pad(DiscActionBar, 0, 10, 0, 10)
+hlist(DiscActionBar, 8, Enum.HorizontalAlignment.Left, Enum.VerticalAlignment.Center)
+
+local ScanBtn = mkbtn(DiscActionBar, "⟳  SCAN GAME", Color3.fromRGB(14,35,22), C.ACCENT,
+	UDim2.fromOffset(104, 26), 4, 1, "ScanBtn")
+corner(ScanBtn, 5)
+stroke(ScanBtn, C.ACCENT, 1)
+
+local FireAllBtn = mkbtn(DiscActionBar, "▶▶  FIRE ALL", C.RED_BG, C.RED,
+	UDim2.fromOffset(96, 26), 4, 2, "FireAllBtn")
+corner(FireAllBtn, 5)
+stroke(FireAllBtn, C.RED, 1)
+
+local DiscCountLbl = mklbl(DiscActionBar, "0 found", 11, C.DIM, false,
+	Enum.TextXAlignment.Right, UDim2.new(1,-220,1,0), nil, 4, 3)
+
+local DiscScrollWrap = mkframe(DiscView, C.BG,
+	UDim2.new(1,0,1,-36), UDim2.new(0,0,0,36), nil, 2, 2, true, "DiscScrollWrap"
+)
+
+local DiscScroll = Instance.new("ScrollingFrame")
+DiscScroll.Size                = UDim2.fromScale(1,1)
+DiscScroll.BackgroundColor3    = C.BG
+DiscScroll.BorderSizePixel     = 0
+DiscScroll.ScrollBarThickness  = 3
+DiscScroll.ScrollBarImageColor3= Color3.fromRGB(0,70,45)
+DiscScroll.CanvasSize          = UDim2.new(0,0,0,0)
+DiscScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+DiscScroll.ClipsDescendants    = true
+DiscScroll.ZIndex              = 2
+DiscScroll.Parent              = DiscScrollWrap
+pad(DiscScroll, 6, 8, 6, 8)
+vlist(DiscScroll, 4)
+
+-- ─────────────────────────────────────────────────────────────
+--  EDITOR TAB
+-- ─────────────────────────────────────────────────────────────
+local EditorView = mkframe(BodyWrap, C.BG,
+	UDim2.fromScale(1,1), nil, nil, 2, 0, true, "EditorView"
+)
+EditorView.Visible = false
+
+-- ─────────────────────────────────────────────────────────────
+--  MISC TAB
+-- ─────────────────────────────────────────────────────────────
+local MiscView = mkframe(BodyWrap, C.BG,
+	UDim2.fromScale(1,1), nil, nil, 2, 0, true, "MiscView"
+)
+MiscView.Visible = false
+
+local MiscScroll = Instance.new("ScrollingFrame")
+MiscScroll.Size                = UDim2.fromScale(1,1)
+MiscScroll.BackgroundColor3    = C.BG
+MiscScroll.BorderSizePixel     = 0
+MiscScroll.ScrollBarThickness  = 3
+MiscScroll.ScrollBarImageColor3= Color3.fromRGB(0,70,45)
+MiscScroll.CanvasSize          = UDim2.new(0,0,0,0)
+MiscScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+MiscScroll.ClipsDescendants    = true
+MiscScroll.ZIndex              = 2
+MiscScroll.Parent              = MiscView
+pad(MiscScroll, 10, 10, 10, 10)
+vlist(MiscScroll, 8)
+
+-- ── MISC: REJOIN CARD ───────────────────────
+local RejoinCard = mkframe(MiscScroll, C.CARD,
+	UDim2.new(1,0,0,70), nil, nil, 3, 1, false, "RejoinCard"
+)
+corner(RejoinCard, 7)
+stroke(RejoinCard, C.BORDER, 1)
+pad(RejoinCard, 10, 12, 10, 12)
+vlist(RejoinCard, 6)
+
+local RejoinTitleRow = mkframe(RejoinCard, nil, UDim2.new(1,0,0,18), nil, nil, 4, 1)
+hlist(RejoinTitleRow, 6, nil, Enum.VerticalAlignment.Center)
+
+local RejoinIcon = mkframe(RejoinTitleRow, C.BLUE_BG, UDim2.fromOffset(16,16), nil, nil, 5, 1)
+corner(RejoinIcon, 3)
+stroke(RejoinIcon, C.BLUE, 1)
+mklbl(RejoinIcon, "R", 9, C.BLUE, true, Enum.TextXAlignment.Center, UDim2.fromScale(1,1), nil, 6)
+
+mklbl(RejoinTitleRow, "REJOIN SERVER", 11, C.TEXT, true,
+	Enum.TextXAlignment.Left, UDim2.new(1,-80,1,0), nil, 5, 2)
+
+local RejoinDescLbl = mklbl(RejoinCard, "Teleports you back into the same server instance", 10, C.DIM, false,
+	Enum.TextXAlignment.Left, UDim2.new(1,0,0,14), nil, 4, 2, true)
+
+local RejoinBtnRow = mkframe(RejoinCard, nil, UDim2.new(1,0,0,24), nil, nil, 4, 3)
+hlist(RejoinBtnRow, 8, nil, Enum.VerticalAlignment.Center)
+
+local RejoinBtn = mkbtn(RejoinBtnRow, "↺  REJOIN", C.BLUE_BG, C.BLUE,
+	UDim2.fromOffset(90, 24), 5, 1, "RejoinBtn")
+corner(RejoinBtn, 5)
+stroke(RejoinBtn, C.BLUE, 1)
+
+local RejoinStatusLbl = mklbl(RejoinBtnRow, "", 10, C.DIM, false,
+	Enum.TextXAlignment.Left, UDim2.new(1,-100,1,0), nil, 5, 2, true)
+
+RejoinBtn.MouseButton1Click:Connect(function()
+	RejoinBtn.Text      = "rejoining…"
+	RejoinBtn.TextColor3= C.DIM
+	RejoinStatusLbl.Text = "connecting to " .. tostring(game.JobId):sub(1,12) .. "…"
+	task.delay(0.5, function()
+		local TeleportService = game:GetService("TeleportService")
+		local ok, err = pcall(function()
+			TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
+		end)
+		if not ok then
+			RejoinBtn.Text       = "↺  REJOIN"
+			RejoinBtn.TextColor3 = C.BLUE
+			RejoinStatusLbl.Text = "⚠ " .. tostring(err):sub(1,40)
+		end
+	end)
+end)
+
+-- ── MISC: ANTILAG / ANTISPAM CARD ───────────
+local AntilagCard = mkframe(MiscScroll, C.CARD,
+	UDim2.new(1,0,0,0), nil, nil, 3, 2, false, "AntilagCard"
+)
+AntilagCard.AutomaticSize = Enum.AutomaticSize.Y
+corner(AntilagCard, 7)
+stroke(AntilagCard, C.BORDER, 1)
+pad(AntilagCard, 10, 12, 12, 12)
+vlist(AntilagCard, 8)
+
+-- Title row
+local ALTitleRow = mkframe(AntilagCard, nil, UDim2.new(1,0,0,18), nil, nil, 4, 1)
+hlist(ALTitleRow, 6, nil, Enum.VerticalAlignment.Center)
+
+local ALIcon = mkframe(ALTitleRow, C.PURPLE_BG, UDim2.fromOffset(16,16), nil, nil, 5, 1)
+corner(ALIcon, 3)
+stroke(ALIcon, C.PURPLE, 1)
+mklbl(ALIcon, "A", 9, C.PURPLE, true, Enum.TextXAlignment.Center, UDim2.fromScale(1,1), nil, 6)
+
+mklbl(ALTitleRow, "ANTILAG / ANTISPAM", 11, C.TEXT, true,
+	Enum.TextXAlignment.Left, UDim2.new(1,-100,1,0), nil, 5, 2)
+
+local ALActiveLbl = mklbl(ALTitleRow, "OFF", 10, C.DIM, true,
+	Enum.TextXAlignment.Right, UDim2.fromOffset(40,18), nil, 5, 3)
+
+mklbl(AntilagCard, "Throttles all Editor fires — enforces a minimum cooldown between\neach remote call to prevent server lag and spam detection.", 10, C.DIM, false,
+	Enum.TextXAlignment.Left, UDim2.new(1,0,0,28), nil, 4, 2)
+
+-- Cooldown input row
+local ALCooldownRow = mkframe(AntilagCard, Color3.fromRGB(14,18,28),
+	UDim2.new(1,0,0,38), nil, nil, 4, 3, false
+)
+corner(ALCooldownRow, 5)
+stroke(ALCooldownRow, C.BORDER, 1)
+pad(ALCooldownRow, 0, 8, 0, 10)
+
+local ALCooldownInner = mkframe(ALCooldownRow, nil, UDim2.fromScale(1,1))
+hlist(ALCooldownInner, 8, nil, Enum.VerticalAlignment.Center)
+
+local ALCooldownTextCol = mkframe(ALCooldownInner, nil, UDim2.new(1,-80,1,0), nil, nil, 5, 1)
+vlist(ALCooldownTextCol, 2)
+mklbl(ALCooldownTextCol, "MIN DELAY BETWEEN FIRES (seconds)", 11, C.TEXT, true,
+	Enum.TextXAlignment.Left, UDim2.new(1,0,0,16), nil, 6, 1)
+mklbl(ALCooldownTextCol, "Applied globally to all Editor remote calls",
+	9, C.DIM, false, Enum.TextXAlignment.Left, UDim2.new(1,0,0,14), nil, 6, 2)
+
+local ALCooldownBox = mkbox(ALCooldownInner, "0.1", "0.1", UDim2.fromOffset(60,26), 5, 2, "ALCooldownBox")
+ALCooldownBox.MultiLine = false
+ALCooldownBox.TextYAlignment = Enum.TextYAlignment.Center
+ALCooldownBox.TextXAlignment = Enum.TextXAlignment.Center
+
+-- Max fires input row
+local ALMaxRow = mkframe(AntilagCard, Color3.fromRGB(14,18,28),
+	UDim2.new(1,0,0,38), nil, nil, 4, 4, false
+)
+corner(ALMaxRow, 5)
+stroke(ALMaxRow, C.BORDER, 1)
+pad(ALMaxRow, 0, 8, 0, 10)
+
+local ALMaxInner = mkframe(ALMaxRow, nil, UDim2.fromScale(1,1))
+hlist(ALMaxInner, 8, nil, Enum.VerticalAlignment.Center)
+
+local ALMaxTextCol = mkframe(ALMaxInner, nil, UDim2.new(1,-80,1,0), nil, nil, 5, 1)
+vlist(ALMaxTextCol, 2)
+mklbl(ALMaxTextCol, "MAX FIRES PER SESSION", 11, C.TEXT, true,
+	Enum.TextXAlignment.Left, UDim2.new(1,0,0,16), nil, 6, 1)
+mklbl(ALMaxTextCol, "Hard cap — stops all firing after N total calls (0 = unlimited)",
+	9, C.DIM, false, Enum.TextXAlignment.Left, UDim2.new(1,0,0,14), nil, 6, 2)
+
+local ALMaxBox = mkbox(ALMaxInner, "0", "0", UDim2.fromOffset(60,26), 5, 2, "ALMaxBox")
+ALMaxBox.MultiLine = false
+ALMaxBox.TextYAlignment = Enum.TextYAlignment.Center
+ALMaxBox.TextXAlignment = Enum.TextXAlignment.Center
+
+-- Toggle + stats row
+local ALBtnRow = mkframe(AntilagCard, nil, UDim2.new(1,0,0,26), nil, nil, 4, 5)
+hlist(ALBtnRow, 8, nil, Enum.VerticalAlignment.Center)
+
+local ALToggleBtn = mkbtn(ALBtnRow, "⚡  ENABLE", C.PURPLE_BG, C.PURPLE,
+	UDim2.fromOffset(88, 26), 5, 1, "ALToggleBtn")
+corner(ALToggleBtn, 5)
+stroke(ALToggleBtn, C.PURPLE, 1)
+
+local ALResetBtn = mkbtn(ALBtnRow, "↺  RESET COUNT", C.CARD, C.DIM,
+	UDim2.fromOffset(110, 26), 5, 2, "ALResetBtn")
+corner(ALResetBtn, 5)
+stroke(ALResetBtn, C.BORDER, 1)
+
+local ALCountLbl = mklbl(ALBtnRow, "0 fires this session", 10, C.DIM, false,
+	Enum.TextXAlignment.Right, UDim2.new(1,-210,1,0), nil, 5, 3, true)
+
+-- Stats bar
+local ALStatsRow = mkframe(AntilagCard, Color3.fromRGB(10,13,20),
+	UDim2.new(1,0,0,22), nil, nil, 4, 6, false
+)
+corner(ALStatsRow, 5)
+pad(ALStatsRow, 0, 8, 0, 8)
+hlist(ALStatsRow, 0, Enum.HorizontalAlignment.Left, Enum.VerticalAlignment.Center)
+
+local ALStatTotal   = mklbl(ALStatsRow, "total: 0", 10, C.DIM, false,
+	Enum.TextXAlignment.Left,   UDim2.new(0.33,0,1,0), nil, 5, 1)
+local ALStatBlocked = mklbl(ALStatsRow, "throttled: 0", 10, C.YELLOW, false,
+	Enum.TextXAlignment.Center, UDim2.new(0.34,0,1,0), nil, 5, 2)
+local ALStatCapped  = mklbl(ALStatsRow, "capped: 0", 10, C.RED, false,
+	Enum.TextXAlignment.Right,  UDim2.new(0.33,0,1,0), nil, 5, 3)
+
+-- ── ANTILAG STATE & LOGIC ────────────────────
+local antilagEnabled  = false
+local antilagFireCount = 0
+local antilagThrottled = 0
+local antilagCapped    = 0
+local antilagLastFire  = 0
+
+local function antilagStats()
+	ALCountLbl.Text   = antilagFireCount .. " fires this session"
+	ALStatTotal.Text  = "total: " .. antilagFireCount
+	ALStatBlocked.Text= "throttled: " .. antilagThrottled
+	ALStatCapped.Text = "capped: " .. antilagCapped
+end
+
+-- Call this before every editorFire — returns true if the call is allowed
+local function antilagCheck()
+	if not antilagEnabled then return true end
+
+	local maxFires  = tonumber(ALMaxBox.Text) or 0
+	local cooldown  = tonumber(ALCooldownBox.Text) or 0.1
+	local now       = tick()
+
+	-- Hard cap check
+	if maxFires > 0 and antilagFireCount >= maxFires then
+		antilagCapped += 1
+		antilagStats()
+		return false
+	end
+
+	-- Cooldown check
+	if (now - antilagLastFire) < cooldown then
+		antilagThrottled += 1
+		antilagStats()
+		return false
+	end
+
+	antilagLastFire  = now
+	antilagFireCount += 1
+	antilagStats()
+	return true
+end
+
+-- Expose globally so editorFire can use it
+getgenv().RemoteScannerAntilag = antilagCheck
+
+ALToggleBtn.MouseButton1Click:Connect(function()
+	antilagEnabled      = not antilagEnabled
+	FireManager.enabled = antilagEnabled
+
+	-- Sync inputs to FireManager on enable
+	if antilagEnabled then
+		local cooldown = tonumber(ALCooldownBox.Text) or 0.1
+		FireManager.maxFPS    = cooldown > 0 and math.floor(1 / cooldown) or 20
+		FireManager._bucket   = 0
+		FireManager._lastTick = os.clock()
+
+		ALToggleBtn.Text            = "■  DISABLE"
+		ALToggleBtn.TextColor3      = C.YELLOW
+		ALToggleBtn.BackgroundColor3= C.YELLOW_BG
+		stroke(ALToggleBtn, C.YELLOW, 1)
+		AntilagCard.BackgroundColor3= Color3.fromRGB(20,18,10)
+		stroke(AntilagCard, C.YELLOW, 1)
+		ALActiveLbl.Text       = "ON"
+		ALActiveLbl.TextColor3 = C.ACCENT
+	else
+		ALToggleBtn.Text            = "⚡  ENABLE"
+		ALToggleBtn.TextColor3      = C.PURPLE
+		ALToggleBtn.BackgroundColor3= C.PURPLE_BG
+		stroke(ALToggleBtn, C.PURPLE, 1)
+		AntilagCard.BackgroundColor3= C.CARD
+		stroke(AntilagCard, C.BORDER, 1)
+		ALActiveLbl.Text       = "OFF"
+		ALActiveLbl.TextColor3 = C.DIM
+	end
+end)
+
+-- Live-update FireManager when inputs change
+ALCooldownBox:GetPropertyChangedSignal("Text"):Connect(function()
+	local cooldown = tonumber(ALCooldownBox.Text) or 0.1
+	if cooldown > 0 then
+		FireManager.maxFPS = math.floor(1 / cooldown)
+	end
+end)
+
+ALMaxBox:GetPropertyChangedSignal("Text"):Connect(function()
+	FireManager.maxFires = tonumber(ALMaxBox.Text) or 0
+end)
+
+ALResetBtn.MouseButton1Click:Connect(function()
+	antilagFireCount       = 0
+	antilagThrottled       = 0
+	antilagCapped          = 0
+	antilagLastFire        = 0
+	FireManager.totalFires = 0
+	FireManager.totalErrors= 0
+	FireManager.errorStreak= 0
+	FireManager.paused     = false
+	FireManager._bucket    = 0
+	FireManager._fpsWindow = {}
+	antilagStats()
+	ALResetBtn.TextColor3 = C.ACCENT
+	ALResetBtn.Text       = "✓  RESET"
+	task.delay(1.2, function()
+		if ALResetBtn and ALResetBtn.Parent then
+			ALResetBtn.TextColor3 = C.DIM
+			ALResetBtn.Text       = "↺  RESET COUNT"
+		end
+	end)
+end)
+
+local EditorScroll = Instance.new("ScrollingFrame")
+EditorScroll.Size                = UDim2.fromScale(1,1)
+EditorScroll.BackgroundColor3    = C.BG
+EditorScroll.BorderSizePixel     = 0
+EditorScroll.ScrollBarThickness  = 3
+EditorScroll.ScrollBarImageColor3= Color3.fromRGB(0,70,45)
+EditorScroll.CanvasSize          = UDim2.new(0,0,0,0)
+EditorScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+EditorScroll.ClipsDescendants    = true
+EditorScroll.ZIndex              = 2
+EditorScroll.Parent              = EditorView
+pad(EditorScroll, 8, 10, 10, 10)
+vlist(EditorScroll, 8)
+
+-- ── EDITOR: SOURCE ROW ──────────────────────
+local SourceSection = mkframe(EditorScroll, C.CARD,
+	UDim2.new(1,0,0,74), nil, nil, 3, 1, false, "SourceSection"
+)
+corner(SourceSection, 7)
+stroke(SourceSection, C.BORDER, 1)
+pad(SourceSection, 8, 10, 8, 12)
+vlist(SourceSection, 5)
+
+local SrcTitleRow = mkframe(SourceSection, nil, UDim2.new(1,0,0,16), nil, nil, 4, 1)
+hlist(SrcTitleRow, 6, nil, Enum.VerticalAlignment.Center)
+
+local SrcIcon = mkframe(SrcTitleRow, C.ORANGE_BG, UDim2.fromOffset(16,16), nil, nil, 5, 1)
+corner(SrcIcon, 3)
+stroke(SrcIcon, C.ORANGE, 1)
+mklbl(SrcIcon, "S", 9, C.ORANGE, true, Enum.TextXAlignment.Center, UDim2.fromScale(1,1), nil, 6)
+
+mklbl(SrcTitleRow, "SOURCE REMOTE", 11, C.ORANGE, true,
+	Enum.TextXAlignment.Left, UDim2.new(1,-30,1,0), nil, 5, 2)
+
+local SrcStatusLbl = mklbl(SrcTitleRow, "not loaded", 10, C.DIM, false,
+	Enum.TextXAlignment.Right, UDim2.new(0,70,1,0), nil, 5, 3)
+
+local SrcInputRow = mkframe(SourceSection, nil, UDim2.new(1,0,0,26), nil, nil, 4, 2)
+hlist(SrcInputRow, 5, nil, Enum.VerticalAlignment.Center)
+
+local RemotePathBox = mkbox(SrcInputRow, "Paste remote path or use ⎘ COPY from Logger…",
+	"", UDim2.new(1,-70,1,0), 5, 1, "RemotePathBox")
+RemotePathBox.MultiLine = false
+RemotePathBox.TextYAlignment = Enum.TextYAlignment.Center
+
+local LoadBtn = mkbtn(SrcInputRow, "⤵ LOAD", Color3.fromRGB(14,35,22), C.ACCENT,
+	UDim2.fromOffset(62, 26), 5, 2, "LoadBtn")
+corner(LoadBtn, 5)
+stroke(LoadBtn, C.ACCENT, 1)
+
+-- ── EDITOR: ARGS SECTION ─────────────────────
+local ArgsSection = mkframe(EditorScroll, C.CARD,
+	UDim2.new(1,0,0,130), nil, nil, 3, 2, false, "ArgsSection"
+)
+corner(ArgsSection, 7)
+stroke(ArgsSection, C.BORDER, 1)
+pad(ArgsSection, 8, 10, 8, 12)
+vlist(ArgsSection, 5)
+
+local ArgsTitleRow = mkframe(ArgsSection, nil, UDim2.new(1,0,0,16), nil, nil, 4, 1)
+hlist(ArgsTitleRow, 6, nil, Enum.VerticalAlignment.Center)
+
+local ArgsIcon = mkframe(ArgsTitleRow, C.BLUE_BG, UDim2.fromOffset(16,16), nil, nil, 5, 1)
+corner(ArgsIcon, 3)
+stroke(ArgsIcon, C.BLUE, 1)
+mklbl(ArgsIcon, "A", 9, C.BLUE, true, Enum.TextXAlignment.Center, UDim2.fromScale(1,1), nil, 6)
+
+mklbl(ArgsTitleRow, "ARGUMENTS EDITOR", 11, C.BLUE, true,
+	Enum.TextXAlignment.Left, UDim2.new(1,-30,1,0), nil, 5, 2)
+
+local ArgsTipLbl = mklbl(ArgsTitleRow, "comma-separated", 9, C.DIM, false,
+	Enum.TextXAlignment.Right, UDim2.new(0,90,1,0), nil, 5, 3)
+
+local ArgsBox = mkbox(ArgsSection,
+	'e.g.  "Kill",  V3(0,10,0),  true,  42',
+	"", UDim2.new(1,0,0,52), 5, 2, "ArgsBox")
+ArgsBox.TextYAlignment = Enum.TextYAlignment.Top
+
+-- Quick-type helpers
+local ArgHintRow = mkframe(ArgsSection, nil, UDim2.new(1,0,0,22), nil, nil, 4, 3)
+hlist(ArgHintRow, 4, nil, Enum.VerticalAlignment.Center)
+
+mklbl(ArgHintRow, "Insert:", 10, C.DIM, false,
+	Enum.TextXAlignment.Left, UDim2.fromOffset(36,22), nil, 4, 1)
+
+local function makeQuickBtn(label, snippet, order)
+	local b = mkbtn(ArgHintRow, label, C.PANEL, C.DIM,
+		UDim2.fromOffset(0, 19), 5, order, "Quick"..order)
+	b.AutomaticSize = Enum.AutomaticSize.X
+	corner(b, 4)
+	stroke(b, C.BORDER, 1)
+	pad(b, 0, 6, 0, 6)
+	b.TextSize = 9
+	b.MouseButton1Click:Connect(function()
+		local cur = ArgsBox.Text
+		ArgsBox.Text = cur .. (cur ~= "" and ",  " or "") .. snippet
+	end)
+	return b
+end
+
+makeQuickBtn("V3",    "V3(0,0,0)",              2)
+makeQuickBtn("CF",    "CF(0,0,0)",              3)
+makeQuickBtn("true",  "true",                   4)
+makeQuickBtn("false", "false",                  5)
+makeQuickBtn("nil",   "nil",                    6)
+makeQuickBtn("Plr",   "Players.LocalPlayer",    7)
+makeQuickBtn('"str"', '"hello"',                8)
+
+-- ── EDITOR: MODIFIERS SECTION ────────────────
+local ModSection = mkframe(EditorScroll, C.CARD,
+	UDim2.new(1,0,0,0), nil, nil, 3, 3, false, "ModSection"
+)
+ModSection.AutomaticSize = Enum.AutomaticSize.Y
+corner(ModSection, 7)
+stroke(ModSection, C.BORDER, 1)
+pad(ModSection, 8, 10, 10, 12)
+vlist(ModSection, 6)
+
+local ModTitleRow = mkframe(ModSection, nil, UDim2.new(1,0,0,16), nil, nil, 4, 1)
+hlist(ModTitleRow, 6, nil, Enum.VerticalAlignment.Center)
+
+local ModIcon = mkframe(ModTitleRow, C.PURPLE_BG, UDim2.fromOffset(16,16), nil, nil, 5, 1)
+corner(ModIcon, 3)
+stroke(ModIcon, C.PURPLE, 1)
+mklbl(ModIcon, "M", 9, C.PURPLE, true, Enum.TextXAlignment.Center, UDim2.fromScale(1,1), nil, 6)
+
+mklbl(ModTitleRow, "SMART MODIFIERS", 11, C.PURPLE, true,
+	Enum.TextXAlignment.Left, UDim2.new(1,-30,1,0), nil, 5, 2)
+
+-- Helper: build a modifier toggle row
+local modStates = {}
+
+local function makeModRow(label, description, key, color, colorBG, order)
+	local Row = mkframe(ModSection, Color3.fromRGB(14,18,28),
+		UDim2.new(1,0,0,44), nil, nil, 4, order, false, "Mod_"..key
+	)
+	corner(Row, 5)
+	stroke(Row, C.BORDER, 1)
+	pad(Row, 0, 8, 0, 10)
+
+	local Inner = mkframe(Row, nil, UDim2.fromScale(1,1))
+	hlist(Inner, 8, nil, Enum.VerticalAlignment.Center)
+
+	local Toggle = mkframe(Inner, Color3.fromRGB(20,24,36),
+		UDim2.fromOffset(34,18), nil, nil, 5, 1
+	)
+	corner(Toggle, 9)
+	stroke(Toggle, C.BORDER, 1)
+	local ToggleDot = mkframe(Toggle, C.DIM,
+		UDim2.fromOffset(12,12),
+		UDim2.new(0, 3, 0.5, 0),
+		Vector2.new(0, 0.5), 6
+	)
+	corner(ToggleDot, 99)
+
+	local TextCol = mkframe(Inner, nil, UDim2.new(1,-42,1,0), nil, nil, 5, 2)
+	vlist(TextCol, 2)
+	mklbl(TextCol, label, 11, C.TEXT, true, Enum.TextXAlignment.Left,
+		UDim2.new(1,0,0,16), nil, 6, 1)
+	mklbl(TextCol, description, 9, C.DIM, false, Enum.TextXAlignment.Left,
+		UDim2.new(1,0,0,14), nil, 6, 2)
+
+	modStates[key] = false
+
+	local function setActive(on)
+		modStates[key] = on
+		if on then
+			Toggle.BackgroundColor3 = colorBG
+			stroke(Toggle, color, 1)
+			ToggleDot.BackgroundColor3 = color
+			ToggleDot.Position = UDim2.new(1,-15,0.5,0)
+			ToggleDot.AnchorPoint = Vector2.new(0, 0.5)
+			Row.BackgroundColor3 = colorBG
+			stroke(Row, color, 1)
+		else
+			Toggle.BackgroundColor3 = Color3.fromRGB(20,24,36)
+			stroke(Toggle, C.BORDER, 1)
+			ToggleDot.BackgroundColor3 = C.DIM
+			ToggleDot.Position = UDim2.new(0, 3, 0.5, 0)
+			ToggleDot.AnchorPoint = Vector2.new(0, 0.5)
+			Row.BackgroundColor3 = Color3.fromRGB(14,18,28)
+			stroke(Row, C.BORDER, 1)
+		end
+	end
+
+	Row.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+			setActive(not modStates[key])
+		end
+	end)
+
+	return Row, setActive
+end
+
+-- Define all modifiers
+local _, setAffectAll    = makeModRow(
+	"AFFECT ALL PLAYERS",
+	"Replaces any Player arg with every player in the server",
+	"affectAll", C.RED, C.RED_BG, 2
+)
+local _, setPlayerSelf   = makeModRow(
+	"FORCE SELF PLAYER",
+	"Injects LocalPlayer as first arg when no player is detected",
+	"selfPlayer", C.BLUE, C.BLUE_BG, 3
+)
+local _, setWorkspaceVec = makeModRow(
+	"WORKSPACE BROADCAST",
+	"Replaces any Vector3 / CFrame arg with a map-center position",
+	"workspaceVec", C.ACCENT, Color3.fromRGB(10,35,22), 4
+)
+local _, setNilArgs      = makeModRow(
+	"WIPE ARGS  (nil fire)",
+	"Fires the remote with zero arguments — useful for discovery",
+	"nilArgs", C.YELLOW, C.YELLOW_BG, 5
+)
+local _, setLoopFire     = makeModRow(
+	"LOOP FIRE",
+	"Continuously fires every 0.1 s until stopped",
+	"loopFire", C.PURPLE, C.PURPLE_BG, 6
+)
+local _, setStagger      = makeModRow(
+	"STAGGER MULTI-FIRE",
+	"Fires 5 times with a 0.05 s stagger between each shot",
+	"stagger", C.ORANGE, C.ORANGE_BG, 7
+)
+local _, setWsSprayer    = makeModRow(
+	"WORKSPACE SPRAY",
+	"Fires once per BasePart in Workspace, injecting its Position",
+	"wsSprayer", C.BLUE, C.BLUE_BG, 8
+)
+local _, setWsFirstOnly  = makeModRow(
+	"SPRAY — FIRST V3 ONLY",
+	"Only replaces the first Vector3/CFrame arg; keeps the rest intact",
+	"wsFirstOnly", C.PURPLE, C.PURPLE_BG, 9
+)
+local _, setGridSpray    = makeModRow(
+	"MAP GRID SPRAY",
+	"Fires on a uniform grid centered on your character (see size/spacing below)",
+	"gridSpray", C.ACCENT, Color3.fromRGB(10,35,22), 10
+)
+
+-- Grid config row
+local GridConfigRow = mkframe(ModSection, Color3.fromRGB(14,18,28),
+	UDim2.new(1,0,0,44), nil, nil, 4, 11, false, "Mod_grid"
+)
+corner(GridConfigRow, 5)
+stroke(GridConfigRow, C.BORDER, 1)
+pad(GridConfigRow, 0, 8, 0, 10)
+
+local GridInner = mkframe(GridConfigRow, nil, UDim2.fromScale(1,1))
+hlist(GridInner, 8, nil, Enum.VerticalAlignment.Center)
+
+local GridTextCol = mkframe(GridInner, nil, UDim2.new(1,-140,1,0), nil, nil, 5, 1)
+vlist(GridTextCol, 2)
+mklbl(GridTextCol, "GRID SIZE  ×  SPACING", 11, C.TEXT, true,
+	Enum.TextXAlignment.Left, UDim2.new(1,0,0,16), nil, 6, 1)
+mklbl(GridTextCol, "N×N grid, each cell spacing studs apart",
+	9, C.DIM, false, Enum.TextXAlignment.Left, UDim2.new(1,0,0,14), nil, 6, 2)
+
+local GridBoxHolder = mkframe(GridInner, nil, UDim2.fromOffset(128,26), nil, nil, 5, 2)
+hlist(GridBoxHolder, 6, nil, Enum.VerticalAlignment.Center)
+
+local GridSizeBox = mkbox(GridBoxHolder, "20", "20", UDim2.fromOffset(56,26), 6, 1, "GridSizeBox")
+GridSizeBox.MultiLine = false
+GridSizeBox.TextYAlignment = Enum.TextYAlignment.Center
+GridSizeBox.TextXAlignment = Enum.TextXAlignment.Center
+
+local GridSpacingBox = mkbox(GridBoxHolder, "50", "50", UDim2.fromOffset(56,26), 6, 2, "GridSpacingBox")
+GridSpacingBox.MultiLine = false
+GridSpacingBox.TextYAlignment = Enum.TextYAlignment.Center
+GridSpacingBox.TextXAlignment = Enum.TextXAlignment.Center
+
+-- Custom delay row
+local DelayRow = mkframe(ModSection, Color3.fromRGB(14,18,28),
+	UDim2.new(1,0,0,44), nil, nil, 4, 12, false, "Mod_delay"
+)
+corner(DelayRow, 5)
+stroke(DelayRow, C.BORDER, 1)
+pad(DelayRow, 0, 8, 0, 10)
+
+local DelayInner = mkframe(DelayRow, nil, UDim2.fromScale(1,1))
+hlist(DelayInner, 8, nil, Enum.VerticalAlignment.Center)
+
+local DelayTextCol = mkframe(DelayInner, nil, UDim2.new(1,-80,1,0), nil, nil, 5, 1)
+vlist(DelayTextCol, 2)
+mklbl(DelayTextCol, "FIRE DELAY (seconds)", 11, C.TEXT, true,
+	Enum.TextXAlignment.Left, UDim2.new(1,0,0,16), nil, 6, 1)
+mklbl(DelayTextCol, "Waits N seconds before executing the fire",
+	9, C.DIM, false, Enum.TextXAlignment.Left, UDim2.new(1,0,0,14), nil, 6, 2)
+
+local DelayBox = mkbox(DelayInner, "0", "0", UDim2.fromOffset(60,26), 5, 2, "DelayBox")
+DelayBox.MultiLine = false
+DelayBox.TextYAlignment = Enum.TextYAlignment.Center
+DelayBox.TextXAlignment = Enum.TextXAlignment.Center
+
+-- ── EDITOR: FIRE BUTTON ROW ──────────────────
+local EditorFireRow = mkframe(EditorScroll, nil, UDim2.new(1,0,0,38), nil, nil, 3, 4)
+hlist(EditorFireRow, 8, Enum.HorizontalAlignment.Left, Enum.VerticalAlignment.Center)
+
+local EditorFireBtn = mkbtn(EditorFireRow, "▶  EXECUTE REMOTE", Color3.fromRGB(10,40,24), C.ACCENT,
+	UDim2.new(0.58,0,0,32), 4, 1, "EditorFireBtn")
+corner(EditorFireBtn, 6)
+stroke(EditorFireBtn, C.ACCENT, 1)
+EditorFireBtn.TextSize = 12
+
+local EditorCopyBtn = mkbtn(EditorFireRow, "⎘  EXPORT LUA", C.CARD, C.DIM,
+	UDim2.new(0.40,0,0,32), 4, 2, "EditorCopyBtn")
+corner(EditorCopyBtn, 6)
+stroke(EditorCopyBtn, C.BORDER, 1)
+EditorCopyBtn.TextSize = 11
+
+-- Status / output
+local EditorStatusLbl = mklbl(EditorScroll, "", 11, C.DIM, false,
+	Enum.TextXAlignment.Left, UDim2.new(1,0,0,18), nil, 3, 5, true)
+
+-- ── EDITOR: ARG FUZZER ───────────────────────
+local FuzzerSection = mkframe(EditorScroll, C.CARD,
+	UDim2.new(1,0,0,0), nil, nil, 3, 6, false, "FuzzerSection"
+)
+FuzzerSection.AutomaticSize = Enum.AutomaticSize.Y
+corner(FuzzerSection, 7)
+stroke(FuzzerSection, C.BORDER, 1)
+pad(FuzzerSection, 8, 10, 10, 12)
+vlist(FuzzerSection, 6)
+
+local FuzzTitleRow = mkframe(FuzzerSection, nil, UDim2.new(1,0,0,16), nil, nil, 4, 1)
+hlist(FuzzTitleRow, 6, nil, Enum.VerticalAlignment.Center)
+
+local FuzzIcon = mkframe(FuzzTitleRow, C.YELLOW_BG, UDim2.fromOffset(16,16), nil, nil, 5, 1)
+corner(FuzzIcon, 3)
+stroke(FuzzIcon, C.YELLOW, 1)
+mklbl(FuzzIcon, "F", 9, C.YELLOW, true, Enum.TextXAlignment.Center, UDim2.fromScale(1,1), nil, 6)
+
+mklbl(FuzzTitleRow, "ARG FUZZER", 11, C.YELLOW, true,
+	Enum.TextXAlignment.Left, UDim2.new(1,-120,1,0), nil, 5, 2)
+
+local FuzzStatusLbl = mklbl(FuzzTitleRow, "idle", 9, C.DIM, false,
+	Enum.TextXAlignment.Right, UDim2.new(0,80,1,0), nil, 5, 3, true)
+
+local FuzzDescLbl = mklbl(FuzzerSection, "Fires with mutated args to test server-side type validation", 10, C.DIM, false,
+	Enum.TextXAlignment.Left, UDim2.new(1,0,0,14), nil, 4, 2, true)
+
+local FuzzFireBtn = mkbtn(FuzzerSection, "⚡  RUN FUZZER", C.YELLOW_BG, C.YELLOW,
+	UDim2.new(1,0,0,26), 4, 3, "FuzzFireBtn")
+corner(FuzzFireBtn, 5)
+stroke(FuzzFireBtn, C.YELLOW, 1)
+FuzzFireBtn.TextSize = 11
+
+-- Results scroll box (fixed height, scrollable)
+local FuzzResultsWrap = mkframe(FuzzerSection, Color3.fromRGB(10,13,20),
+	UDim2.new(1,0,0,110), nil, nil, 4, 4, true, "FuzzResultsWrap"
+)
+corner(FuzzResultsWrap, 5)
+stroke(FuzzResultsWrap, C.BORDER, 1)
+
+local FuzzResultsScroll = Instance.new("ScrollingFrame")
+FuzzResultsScroll.Size                = UDim2.fromScale(1,1)
+FuzzResultsScroll.BackgroundTransparency = 1
+FuzzResultsScroll.BorderSizePixel     = 0
+FuzzResultsScroll.ScrollBarThickness  = 2
+FuzzResultsScroll.ScrollBarImageColor3= C.BORDER
+FuzzResultsScroll.CanvasSize          = UDim2.new(0,0,0,0)
+FuzzResultsScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+FuzzResultsScroll.ClipsDescendants    = true
+FuzzResultsScroll.ZIndex              = 5
+FuzzResultsScroll.Parent              = FuzzResultsWrap
+pad(FuzzResultsScroll, 4, 6, 4, 6)
+vlist(FuzzResultsScroll, 2)
+
+local function addFuzzResult(text, color)
+	local lbl = mklbl(FuzzResultsScroll, text, 10, color or C.DIM, false,
+		Enum.TextXAlignment.Left, UDim2.new(1,0,0,14), nil, 5, 0, true)
+	lbl.Font = Enum.Font.Code
+	-- auto scroll to bottom
+	task.defer(function()
+		FuzzResultsScroll.CanvasPosition = Vector2.new(0, math.huge)
+	end)
+	return lbl
+end
+
+local function clearFuzzResults()
+	for _, c in ipairs(FuzzResultsScroll:GetChildren()) do
+		if c:IsA("TextLabel") then c:Destroy() end
+	end
+end
+
+-- ── EDITOR: RETURN VALUE INSPECTOR ───────────
+local ReturnSection = mkframe(EditorScroll, C.CARD,
+	UDim2.new(1,0,0,0), nil, nil, 3, 7, false, "ReturnSection"
+)
+ReturnSection.AutomaticSize = Enum.AutomaticSize.Y
+corner(ReturnSection, 7)
+stroke(ReturnSection, C.BORDER, 1)
+pad(ReturnSection, 8, 10, 10, 12)
+vlist(ReturnSection, 6)
+
+local ReturnTitleRow = mkframe(ReturnSection, nil, UDim2.new(1,0,0,16), nil, nil, 4, 1)
+hlist(ReturnTitleRow, 6, nil, Enum.VerticalAlignment.Center)
+
+local ReturnIcon = mkframe(ReturnTitleRow, Color3.fromRGB(10,35,22), UDim2.fromOffset(16,16), nil, nil, 5, 1)
+corner(ReturnIcon, 3)
+stroke(ReturnIcon, C.ACCENT, 1)
+mklbl(ReturnIcon, "R", 9, C.ACCENT, true, Enum.TextXAlignment.Center, UDim2.fromScale(1,1), nil, 6)
+
+mklbl(ReturnTitleRow, "RETURN VALUE INSPECTOR", 11, C.ACCENT, true,
+	Enum.TextXAlignment.Left, UDim2.new(1,-120,1,0), nil, 5, 2)
+
+local ReturnStatusLbl = mklbl(ReturnTitleRow, "InvokeServer only", 9, C.DIM, false,
+	Enum.TextXAlignment.Right, UDim2.new(0,100,1,0), nil, 5, 3, true)
+
+local ReturnDescLbl = mklbl(ReturnSection, "Captures and displays the value returned by the server", 10, C.DIM, false,
+	Enum.TextXAlignment.Left, UDim2.new(1,0,0,14), nil, 4, 2, true)
+
+local ReturnFireBtn = mkbtn(ReturnSection, "⟳  INVOKE & CAPTURE", Color3.fromRGB(10,35,22), C.ACCENT,
+	UDim2.new(1,0,0,26), 4, 3, "ReturnFireBtn")
+corner(ReturnFireBtn, 5)
+stroke(ReturnFireBtn, C.ACCENT, 1)
+ReturnFireBtn.TextSize = 11
+
+local ReturnResultBox = mkbox(ReturnSection,
+	"Return value will appear here…",
+	"", UDim2.new(1,0,0,60), 5, 4, "ReturnResultBox")
+ReturnResultBox.TextEditable = false
+ReturnResultBox.TextYAlignment = Enum.TextYAlignment.Top
+ReturnResultBox.BackgroundColor3 = Color3.fromRGB(10,13,20)
+
+-- ─────────────────────────────────────────────
+--  EDITOR LOGIC
+-- ─────────────────────────────────────────────
+
+-- Apply modifiers to base args to get final args list
+local function applyModifiers(baseArgs, remote, isEvent)
+	if modStates["nilArgs"] then
+		return {}
+	end
+
+	local args = {}
+	for _, v in ipairs(baseArgs) do
+		table.insert(args, v)
+	end
+
+	-- Workspace Broadcast: swap any V3/CFrame to workspace center
+	if modStates["workspaceVec"] then
+		local ws   = game:GetService("Workspace")
+		local center
+		pcall(function()
+			local extents = ws:FindFirstChildWhichIsA("Terrain")
+			center = ws.CurrentCamera and ws.CurrentCamera.CFrame.Position
+				or Vector3.new(0, 50, 0)
+		end)
+		center = center or Vector3.new(0, 50, 0)
+		for i, v in ipairs(args) do
+			local t = typeof(v)
+			if t == "Vector3" then
+				args[i] = center
+			elseif t == "CFrame" then
+				args[i] = CFrame.new(center)
+			end
+		end
+		-- If no vector found, append one
+		local hasVec = false
+		for _, v in ipairs(args) do
+			if typeof(v) == "Vector3" or typeof(v) == "CFrame" then
+				hasVec = true; break
+			end
+		end
+		if not hasVec then
+			table.insert(args, center)
+		end
+	end
+
+	-- Force Self Player: inject LocalPlayer if no Player arg detected
+	if modStates["selfPlayer"] then
+		local hasPlayer = false
+		for _, v in ipairs(args) do
+			if typeof(v) == "Instance" and v:IsA("Player") then
+				hasPlayer = true; break
+			end
+		end
+		if not hasPlayer then
+			table.insert(args, 1, LocalPlayer)
+		end
+	end
+
+	return args
+end
+
+-- Resolve the remote instance from a path string or remoteList entry
+local function resolveRemote(pathText)
+	pathText = pathText:match("^%s*(.-)%s*$")
+	-- Strip method call suffix like ":FireServer(...)"
+	pathText = pathText:match("^([^:]+)") or pathText
+
+	-- Check if it matches a loaded remote name
+	for _, e in ipairs(remoteList) do
+		if e.name == pathText then
+			return e.remote, e.method == "FireServer"
+		end
+	end
+
+	-- Try resolving via game tree
+	local ok, inst = pcall(function()
+		local parts = pathText:split(".")
+		local cur = game
+		for i = 2, #parts do
+			cur = cur:FindFirstChild(parts[i]) or cur[parts[i]]
+		end
+		return cur
+	end)
+	if ok and typeof(inst) == "Instance" then
+		local isEvent = inst.ClassName == "RemoteEvent"
+		return inst, isEvent
+	end
+
+	return nil, nil
+end
+
+local editorLoopThread = nil
+local editorIsLooping  = false
+
+local function setEditorStatus(msg, color, duration)
+	EditorStatusLbl.Text      = msg
+	EditorStatusLbl.TextColor3 = color or C.DIM
+	if duration then
+		task.delay(duration, function()
+			if EditorStatusLbl.Text == msg then
+				EditorStatusLbl.Text = ""
+			end
+		end)
+	end
+end
+
+-- Core fire function for editor (single or multi-player)
+local function editorFire(remote, isEvent, finalArgs)
+	-- Fire manager throttle
+	if FireManager.enabled then
+		-- Spin-wait up to 2s for a token
+		local deadline = os.clock() + 2
+		while not fmCanFire() do
+			if os.clock() > deadline then
+				return false, "throttled by FireManager"
+			end
+			task.wait(0.01)
+		end
+	end
+
+	replayFlag = true
+	local ok, err = pcall(function()
+		if isEvent then
+			remote:FireServer(table.unpack(finalArgs))
+		else
+			task.spawn(function()
+				remote:InvokeServer(table.unpack(finalArgs))
+			end)
+		end
+	end)
+	replayFlag = false
+	fmRecordFire(ok)
+	return ok, err
+end
+
+-- Main execute
+local function executeEditor()
+	-- Resolve remote
+	local pathText = RemotePathBox.Text
+	if pathText == "" then
+		setEditorStatus("⚠  no remote loaded — paste a path or use Logger ⎘ COPY", C.YELLOW, 3)
+		return
+	end
+
+	local remote, isEvent = resolveRemote(pathText)
+	if not remote then
+		setEditorStatus("⚠  could not resolve remote: " .. pathText:sub(1,40), C.RED, 3)
+		return
+	end
+
+	-- Parse args from box
+	local rawArgs = parseArgList(ArgsBox.Text)
+	local finalArgs = applyModifiers(rawArgs, remote, isEvent)
+
+	-- Apply fire delay
+	local delayVal = tonumber(DelayBox.Text) or 0
+	if delayVal > 0 then
+		setEditorStatus("⏱  firing in " .. delayVal .. "s...", C.YELLOW)
+		task.wait(delayVal)
+	end
+
+	-- Stagger mode: fire 5 times
+	if modStates["stagger"] then
+		task.spawn(function()
+			setEditorStatus("⚡  stagger firing (5×)…", C.ORANGE)
+			for i = 1, 5 do
+				local ok, err = editorFire(remote, isEvent, finalArgs)
+				if not ok then
+					setEditorStatus("⚠  stagger shot "..i.." failed: "..tostring(err):sub(1,35), C.RED, 3)
+					return
+				end
+				task.wait(0.05)
+			end
+			setEditorStatus("✓  stagger complete (5 shots)", C.ORANGE, 2.5)
+		end)
+		return
+	end
+
+	-- Workspace Spray: fire once per BasePart, injecting its Position/CFrame
+	if modStates["wsSprayer"] then
+		task.spawn(function()
+			local parts = {}
+			local function collectParts(inst)
+				local ok, children = pcall(function() return inst:GetChildren() end)
+				if not ok then return end
+				for _, child in ipairs(children) do
+					if child:IsA("BasePart") then
+						table.insert(parts, child)
+					end
+					collectParts(child)
+				end
+			end
+			collectParts(game:GetService("Workspace"))
+
+			if #parts == 0 then
+				setEditorStatus("⚠  no BaseParts found in Workspace", C.YELLOW, 3)
+				return
+			end
+
+			local firstOnly = modStates["wsFirstOnly"]
+			setEditorStatus("⚡  spraying " .. #parts .. " parts" .. (firstOnly and " (first V3 only)…" or "…"), C.BLUE)
+
+			local fired, failed = 0, 0
+			for _, part in ipairs(parts) do
+				local sprayArgs = {}
+				local injected  = false
+				for _, v in ipairs(finalArgs) do
+					local t = typeof(v)
+					if t == "Vector3" and (not firstOnly or not injected) then
+						table.insert(sprayArgs, part.Position)
+						injected = true
+					elseif t == "CFrame" and (not firstOnly or not injected) then
+						table.insert(sprayArgs, part.CFrame)
+						injected = true
+					else
+						table.insert(sprayArgs, v)
+					end
+				end
+				if not injected then
+					table.insert(sprayArgs, part.Position)
+				end
+
+				local ok, err = editorFire(remote, isEvent, sprayArgs)
+				if ok then
+					fired += 1
+				else
+					failed += 1
+				end
+
+				if fired % 10 == 0 then
+					task.wait(0.05)
+				end
+			end
+
+			setEditorStatus(
+				"✓  spray done — " .. fired .. " fired, " .. failed .. " failed",
+				C.BLUE, 4
+			)
+		end)
+		return
+	end
+
+	-- MAP GRID SPRAY: uniform grid centered on local character
+	if modStates["gridSpray"] then
+		task.spawn(function()
+			local gridSize = math.clamp(math.floor(tonumber(GridSizeBox.Text) or 10), 2, 50)
+			local spacing  = math.clamp(tonumber(GridSpacingBox.Text) or 50, 5, 500)
+
+			-- Center on HumanoidRootPart, fall back to origin
+			local root   = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+			local center = root and root.Position or Vector3.new(0, 0, 0)
+			local y      = center.Y
+			local total  = gridSize * gridSize
+			local half   = (gridSize - 1) / 2
+
+			setEditorStatus("⚡  grid spraying " .. total .. " positions  (" .. gridSize .. "×" .. gridSize .. ", " .. spacing .. " studs)…", C.ACCENT)
+
+			local fired, failed = 0, 0
+			for gx = 0, gridSize - 1 do
+				for gz = 0, gridSize - 1 do
+					local pos = Vector3.new(
+						center.X + (gx - half) * spacing,
+						y,
+						center.Z + (gz - half) * spacing
+					)
+
+					-- Always replace first V3/CFrame only (position arg)
+					local gridArgs = {}
+					local injected = false
+					for _, v in ipairs(finalArgs) do
+						local t = typeof(v)
+						if (t == "Vector3" or t == "CFrame") and not injected then
+							table.insert(gridArgs, t == "CFrame" and CFrame.new(pos) or pos)
+							injected = true
+						else
+							table.insert(gridArgs, v)
+						end
+					end
+					if not injected then
+						table.insert(gridArgs, pos)
+					end
+
+					local ok, err = editorFire(remote, isEvent, gridArgs)
+					if ok then fired += 1 else failed += 1 end
+
+					if fired % 10 == 0 then
+						task.wait(0.05)
+					end
+				end
+			end
+
+			setEditorStatus(
+				"✓  grid done — " .. fired .. " fired, " .. failed .. " failed  (" .. gridSize .. "×" .. gridSize .. ")",
+				C.ACCENT, 5
+			)
+		end)
+		return
+	end
+
+	-- Affect All Players mode
+	if modStates["affectAll"] then
+		task.spawn(function()
+			local count = 0
+			for _, plr in ipairs(Players:GetPlayers()) do
+				local playerArgs = {}
+				local injected = false
+				for _, v in ipairs(finalArgs) do
+					if typeof(v) == "Instance" and v:IsA("Player") then
+						table.insert(playerArgs, plr)
+						injected = true
+					else
+						table.insert(playerArgs, v)
+					end
+				end
+				if not injected then
+					table.insert(playerArgs, 1, plr)
+				end
+				local ok, err = editorFire(remote, isEvent, playerArgs)
+				if ok then count += 1 end
+				task.wait(0.03)
+			end
+			setEditorStatus("✓  fired for " .. count .. " player(s)", C.ACCENT, 3)
+		end)
+		return
+	end
+
+	-- Loop mode
+	if modStates["loopFire"] then
+		if editorIsLooping then
+			-- already looping, stop
+			editorIsLooping = false
+			EditorFireBtn.Text      = "▶  EXECUTE REMOTE"
+			EditorFireBtn.TextColor3 = C.ACCENT
+			EditorFireBtn.BackgroundColor3 = Color3.fromRGB(10,40,24)
+			setEditorStatus("■  loop stopped", C.DIM, 2)
+		else
+			editorIsLooping = true
+			EditorFireBtn.Text      = "■  STOP LOOP"
+			EditorFireBtn.TextColor3 = C.YELLOW
+			EditorFireBtn.BackgroundColor3 = C.YELLOW_BG
+			stroke(EditorFireBtn, C.YELLOW, 1)
+			editorLoopThread = task.spawn(function()
+				local ticks = 0
+				while editorIsLooping do
+					local ok, err = editorFire(remote, isEvent, finalArgs)
+					ticks += 1
+					if not ok then
+						setEditorStatus("⚠  loop err: " .. tostring(err):sub(1,40), C.RED, 3)
+					else
+						setEditorStatus("↻  looping… " .. ticks .. " fires", C.PURPLE)
+					end
+					task.wait(0.1)
+				end
+			end)
+		end
+		return
+	end
+
+	-- Normal single fire
+	local ok, err = editorFire(remote, isEvent, finalArgs)
+	if ok then
+		local typeStr = isEvent and "EVENT" or "FUNC"
+		setEditorStatus("✓  ["..typeStr.."] fired — " .. #finalArgs .. " arg(s)", C.ACCENT, 3)
+	else
+		setEditorStatus("⚠  fire failed: " .. tostring(err):sub(1,50), C.RED, 4)
+	end
+end
+
+EditorFireBtn.MouseButton1Click:Connect(executeEditor)
+
+-- ─────────────────────────────────────────────
+--  ARG FUZZER LOGIC
+-- ─────────────────────────────────────────────
+local FUZZ_PAYLOADS = {
+	{ label = "nil",           value = function() return nil end },
+	{ label = "true",          value = function() return true end },
+	{ label = "false",         value = function() return false end },
+	{ label = "0",             value = function() return 0 end },
+	{ label = "-1",            value = function() return -1 end },
+	{ label = "math.huge",     value = function() return math.huge end },
+	{ label = "NaN",           value = function() return 0/0 end },
+	{ label = '""',            value = function() return "" end },
+	{ label = "long string",   value = function() return string.rep("A", 256) end },
+	{ label = "V3(0,0,0)",     value = function() return Vector3.new(0,0,0) end },
+	{ label = "V3(huge)",      value = function() return Vector3.new(math.huge,math.huge,math.huge) end },
+	{ label = "V3(neg)",       value = function() return Vector3.new(-99999,-99999,-99999) end },
+	{ label = "CF.new()",      value = function() return CFrame.new() end },
+	{ label = "LocalPlayer",   value = function() return LocalPlayer end },
+	{ label = "{}  (table)",   value = function() return {} end },
+}
+
+FuzzFireBtn.MouseButton1Click:Connect(function()
+	local pathText = RemotePathBox.Text:match("^%s*(.-)%s*$")
+	if pathText == "" then
+		FuzzStatusLbl.Text      = "no remote"
+		FuzzStatusLbl.TextColor3= C.RED
+		return
+	end
+
+	local remote, isEvent = resolveRemote(pathText)
+	if not remote then
+		FuzzStatusLbl.Text      = "not found"
+		FuzzStatusLbl.TextColor3= C.RED
+		return
+	end
+
+	clearFuzzResults()
+	FuzzFireBtn.Text      = "fuzzing…"
+	FuzzFireBtn.TextColor3= C.DIM
+	FuzzStatusLbl.Text      = "running"
+	FuzzStatusLbl.TextColor3= C.YELLOW
+
+	task.spawn(function()
+		local passed, errored = 0, 0
+		addFuzzResult("── " .. (isEvent and "EVENT" or "FUNC") .. "  " .. (pathText:match("[^%.]+$") or pathText) .. " ──", C.DIM)
+
+		for _, payload in ipairs(FUZZ_PAYLOADS) do
+			local args = { payload.value() }
+			replayFlag = true
+			local ok, res = pcall(function()
+				if isEvent then
+					remote:FireServer(table.unpack(args))
+				else
+					return remote:InvokeServer(table.unpack(args))
+				end
+			end)
+			replayFlag = false
+
+			if ok then
+				passed += 1
+				local retStr = (res ~= nil) and ("→ " .. serialize(res)) or ""
+				addFuzzResult("✓  " .. payload.label .. "  " .. retStr, C.ACCENT)
+			else
+				errored += 1
+				local msg = tostring(res):match(":%d+: (.+)") or tostring(res)
+				addFuzzResult("⚠  " .. payload.label .. "  → " .. msg:sub(1,55), C.RED)
+			end
+
+			task.wait(0.06)
+		end
+
+		addFuzzResult("── done: " .. passed .. " passed, " .. errored .. " errored ──", C.DIM)
+		FuzzFireBtn.Text       = "⚡  RUN FUZZER"
+		FuzzFireBtn.TextColor3 = C.YELLOW
+		FuzzStatusLbl.Text      = passed .. "✓  " .. errored .. "⚠"
+		FuzzStatusLbl.TextColor3= errored > 0 and C.RED or C.ACCENT
+	end)
+end)
+
+-- ─────────────────────────────────────────────
+--  RETURN VALUE INSPECTOR LOGIC
+-- ─────────────────────────────────────────────
+ReturnFireBtn.MouseButton1Click:Connect(function()
+	local pathText = RemotePathBox.Text:match("^%s*(.-)%s*$")
+	if pathText == "" then
+		ReturnStatusLbl.Text      = "no remote"
+		ReturnStatusLbl.TextColor3= C.RED
+		return
+	end
+
+	local remote, isEvent = resolveRemote(pathText)
+	if not remote then
+		ReturnStatusLbl.Text      = "not found"
+		ReturnStatusLbl.TextColor3= C.RED
+		return
+	end
+
+	if isEvent then
+		ReturnResultBox.Text       = "⚠  FireServer remotes do not return values.\nSwitch to an InvokeServer (RemoteFunction) remote."
+		ReturnResultBox.TextColor3 = C.YELLOW
+		ReturnStatusLbl.Text       = "events only"
+		ReturnStatusLbl.TextColor3 = C.YELLOW
+		return
+	end
+
+	ReturnFireBtn.Text       = "invoking…"
+	ReturnFireBtn.TextColor3 = C.DIM
+	ReturnStatusLbl.Text      = "waiting"
+	ReturnStatusLbl.TextColor3= C.YELLOW
+	ReturnResultBox.Text      = "waiting for server response…"
+	ReturnResultBox.TextColor3= C.DIM
+
+	local rawArgs   = parseArgList(ArgsBox.Text)
+	local finalArgs = applyModifiers(rawArgs, remote, false)
+
+	task.spawn(function()
+		replayFlag = true
+		local ok, result = pcall(function()
+			return remote:InvokeServer(table.unpack(finalArgs))
+		end)
+		replayFlag = false
+
+		task.defer(function()
+			ReturnFireBtn.Text       = "⟳  INVOKE & CAPTURE"
+			ReturnFireBtn.TextColor3 = C.ACCENT
+			if ok then
+				local t = typeof(result)
+				local display
+				if result == nil then
+					display = "nil  (server returned nothing)"
+					ReturnResultBox.TextColor3 = C.DIM
+				elseif t == "table" then
+					-- Pretty print table up to depth 3
+					local lines = {}
+					local function dumpTable(tbl, depth, prefix)
+						if depth > 3 then return end
+						for k, v in pairs(tbl) do
+							local vt = typeof(v)
+							if vt == "table" then
+								table.insert(lines, prefix .. tostring(k) .. ":")
+								dumpTable(v, depth+1, prefix .. "  ")
+							else
+								table.insert(lines, prefix .. tostring(k) .. " = " .. serialize(v))
+							end
+							if #lines > 40 then table.insert(lines, "  … (truncated)"); return end
+						end
+					end
+					dumpTable(result, 1, "  ")
+					display = "table {\n" .. table.concat(lines, "\n") .. "\n}"
+					ReturnResultBox.TextColor3 = C.TEXT
+				else
+					display = t .. "  →  " .. serialize(result)
+					ReturnResultBox.TextColor3 = C.ACCENT
+				end
+				ReturnResultBox.Text      = display
+				ReturnStatusLbl.Text      = "✓ " .. typeof(result)
+				ReturnStatusLbl.TextColor3= C.ACCENT
+			else
+				local msg = tostring(result):match(":%d+: (.+)") or tostring(result)
+				ReturnResultBox.Text       = "⚠ error:\n" .. msg
+				ReturnResultBox.TextColor3 = C.RED
+				ReturnStatusLbl.Text       = "errored"
+				ReturnStatusLbl.TextColor3 = C.RED
+			end
+		end)
+	end)
+end)
+	local pathText = RemotePathBox.Text:match("^%s*(.-)%s*$")
+	if pathText == "" then
+		setEditorStatus("⚠  no remote — nothing to export", C.YELLOW, 2.5)
+		return
+	end
+
+	-- Strip method suffix if present
+	local cleanPath = pathText:match("^([^:]+)") or pathText
+
+	-- Determine method
+	local remote, isEvent = resolveRemote(cleanPath)
+	local methodStr = (isEvent == false) and "InvokeServer" or "FireServer"
+
+	-- Build args string
+	local argsRaw = ArgsBox.Text:match("^%s*(.-)%s*$")
+	local argsStr = argsRaw ~= "" and argsRaw or ""
+
+	-- Build comment for active modifiers
+	local mods = {}
+	for k, v in pairs(modStates) do
+		if v then table.insert(mods, k) end
+	end
+	local modComment = #mods > 0 and ("-- Modifiers: " .. table.concat(mods, ", ") .. "\n") or ""
+
+	local delayVal = tonumber(DelayBox.Text) or 0
+	local delayLine = delayVal > 0 and ("task.wait(" .. delayVal .. ")\n") or ""
+
+	local pathLua
+	do
+		local parts = cleanPath:split(".")
+		if parts[1] == "game" then
+			pathLua = cleanPath
+		else
+			pathLua = 'game:GetService("' .. parts[1] .. '")'
+			for i = 2, #parts do
+				pathLua = pathLua .. ':FindFirstChild("' .. parts[i] .. '")'
+			end
+		end
+	end
+
+	local lua = modComment
+		.. delayLine
+		.. "local remote = " .. pathLua .. "\n"
+		.. "remote:" .. methodStr .. "(" .. argsStr .. ")"
+
+	setclipboard(lua)
+	EditorCopyBtn.TextColor3 = C.ACCENT
+	EditorCopyBtn.Text       = "✓  COPIED!"
+	task.delay(1.5, function()
+		if EditorCopyBtn and EditorCopyBtn.Parent then
+			EditorCopyBtn.TextColor3 = C.DIM
+			EditorCopyBtn.Text       = "⎘  EXPORT LUA"
+		end
+	end)
+	setEditorStatus("✓  Lua script copied to clipboard", C.ACCENT, 3)
+end)
+
+-- Load button: resolve the path and populate ArgsBox from last known args
+LoadBtn.MouseButton1Click:Connect(function()
+	local pathText = RemotePathBox.Text:match("^%s*(.-)%s*$")
+
+	-- If path contains a method call, extract args from it too
+	-- e.g.  game.RS.KillEvent:FireServer("Kill", V3(0,10,0))
+	local methodSuffix = pathText:match(":(%w+)%((.*)%)$")
+	local argsPart     = pathText:match(":[%w]+%((.*)%)$")
+	if methodSuffix then
+		RemotePathBox.Text = pathText:match("^([^:]+)")
+		if argsPart and argsPart ~= "" and ArgsBox.Text == "" then
+			ArgsBox.Text = argsPart
+		end
+	end
+
+	local cleanPath = RemotePathBox.Text:match("^%s*(.-)%s*$")
+	local remote, isEvent = resolveRemote(cleanPath)
+
+	if remote then
+		-- Check if we have stored args for it
+		local entry = remoteMap[remote]
+		if entry and entry.lastArgs and #entry.lastArgs > 0 then
+			ArgsBox.Text = serializeArgs(entry.lastArgs)
+		end
+		local typeStr = isEvent and "EVENT" or "FUNCTION"
+		SrcStatusLbl.Text       = "✓ " .. typeStr
+		SrcStatusLbl.TextColor3 = C.ACCENT
+		setEditorStatus("✓  Loaded: " .. cleanPath:match("[^%.]+$") or cleanPath, C.ACCENT, 3)
+	else
+		SrcStatusLbl.Text       = "not found"
+		SrcStatusLbl.TextColor3 = C.RED
+		setEditorStatus("⚠  Remote not found in game tree. You can still edit and fire manually.", C.YELLOW, 4)
+	end
+end)
+
+-- ─────────────────────────────────────────────
+--  TAB SWITCHER
+-- ─────────────────────────────────────────────
+local function switchTab(tab)
+	LoggerView.Visible = false
+	DiscView.Visible   = false
+	EditorView.Visible = false
+	MiscView.Visible   = false
+
+	LoggerTabBtn.BackgroundColor3 = C.CARD; LoggerTabBtn.TextColor3 = C.DIM
+	DiscTabBtn.BackgroundColor3   = C.CARD; DiscTabBtn.TextColor3   = C.DIM
+	EditorTabBtn.BackgroundColor3 = C.CARD; EditorTabBtn.TextColor3 = C.DIM
+	MiscTabBtn.BackgroundColor3   = C.CARD; MiscTabBtn.TextColor3   = C.DIM
+	stroke(LoggerTabBtn, C.BORDER, 0); stroke(DiscTabBtn, C.BORDER, 0)
+	stroke(EditorTabBtn, C.BORDER, 0); stroke(MiscTabBtn, C.BORDER, 0)
+
+	ClearBtn.Visible = false
+
+	if tab == "logger" then
+		LoggerView.Visible            = true
+		LoggerTabBtn.BackgroundColor3 = C.ACCENT
+		LoggerTabBtn.TextColor3       = C.BG
+		ClearBtn.Visible              = true
+	elseif tab == "disc" then
+		DiscView.Visible            = true
+		DiscTabBtn.BackgroundColor3 = C.ACCENT
+		DiscTabBtn.TextColor3       = C.BG
+	elseif tab == "editor" then
+		EditorView.Visible            = true
+		EditorTabBtn.BackgroundColor3 = C.ORANGE
+		EditorTabBtn.TextColor3       = C.BG
+	else -- misc
+		MiscView.Visible            = true
+		MiscTabBtn.BackgroundColor3 = C.BLUE
+		MiscTabBtn.TextColor3       = C.BG
+	end
+end
+
+LoggerTabBtn.MouseButton1Click:Connect(function() switchTab("logger") end)
+DiscTabBtn.MouseButton1Click:Connect(function()   switchTab("disc")   end)
+EditorTabBtn.MouseButton1Click:Connect(function() switchTab("editor") end)
+MiscTabBtn.MouseButton1Click:Connect(function()   switchTab("misc")   end)
+
+-- ─────────────────────────────────────────────
+--  CARD BUILDER  (Logger tab)
+-- ─────────────────────────────────────────────
+local function shortName(fullName)
+	local parts = fullName:split(".")
+	local n = #parts
+	if n >= 2 then
+		return parts[n-1] .. "." .. parts[n]
+	end
+	return parts[n]
+end
+
+local function buildCard(entry, order)
+	local isEvent = entry.method == "FireServer"
+
+	local Card = mkframe(Scroll, C.CARD,
+		UDim2.new(1,0,0,96), nil, nil, 3, order, false, "Card"
+	)
+	corner(Card, 7)
+	stroke(Card, C.BORDER, 1)
+	pad(Card, 8, 10, 8, 12)
+	vlist(Card, 4)
+
+	local Row1 = mkframe(Card, nil, UDim2.new(1,0,0,20), nil, nil, 4, 1)
+	hlist(Row1, 6, nil, Enum.VerticalAlignment.Center)
+
+	local badgeBg    = isEvent and C.BLUE_BG or Color3.fromRGB(38,22,65)
+	local badgeColor = isEvent and C.BLUE     or Color3.fromRGB(155,90,255)
+	local badgeText  = isEvent and "EVENT"    or "FUNC"
+	local Badge = mkframe(Row1, badgeBg, UDim2.fromOffset(isEvent and 44 or 36, 17), nil, nil, 5, 1)
+	corner(Badge, 4)
+	stroke(Badge, badgeColor, 1)
+	mklbl(Badge, badgeText, 9, badgeColor, true,
+		Enum.TextXAlignment.Center, UDim2.fromScale(1,1), nil, 6)
+
+	local NameLbl = mklbl(Row1, shortName(entry.name), 13, C.TEXT, true,
+		Enum.TextXAlignment.Left, UDim2.new(1,-80,1,0), nil, 5, 2, true)
+	NameLbl.LayoutOrder = 2
+
+	local CountBadge = mkframe(Row1, Color3.fromRGB(18,22,35),
+		UDim2.fromOffset(34,17), nil, nil, 5, 3)
+	corner(CountBadge, 4)
+	stroke(CountBadge, C.BORDER, 1)
+	local CountLbl = mklbl(CountBadge, "0×", 10, C.YELLOW, true,
+		Enum.TextXAlignment.Center, UDim2.fromScale(1,1), nil, 6)
+
+	local Row2 = mkframe(Card, nil, UDim2.new(1,0,0,16), nil, nil, 4, 2)
+	local ArgsLbl = mklbl(Row2, "∅ waiting...", 11, C.DIM, false,
+		Enum.TextXAlignment.Left, UDim2.fromScale(1,1), nil, 5, 0, true)
+
+	local Row3 = mkframe(Card, nil, UDim2.new(1,0,0,22), nil, nil, 4, 3)
+	hlist(Row3, 5, nil, Enum.VerticalAlignment.Center)
+
+	local BlockBtn = mkbtn(Row3, "⊘  BLOCK", C.CARD, C.DIM,
+		UDim2.fromOffset(70, 22), 5, 1, "BlockBtn")
+	corner(BlockBtn, 5)
+	stroke(BlockBtn, C.BORDER, 1)
+
+	local FireBtn = mkbtn(Row3, "▶  FIRE", Color3.fromRGB(14,35,22), C.ACCENT,
+		UDim2.fromOffset(60, 22), 5, 2, "FireBtn")
+	corner(FireBtn, 5)
+	stroke(FireBtn, C.ACCENT, 1)
+
+	local CopyBtn = mkbtn(Row3, "⎘  COPY", C.CARD, C.DIM,
+		UDim2.fromOffset(60, 22), 5, 3, "CopyBtn")
+	corner(CopyBtn, 5)
+	stroke(CopyBtn, C.BORDER, 1)
+
+	local LoopBtn = mkbtn(Row3, "↺  LOOP", C.CARD, C.DIM,
+		UDim2.fromOffset(60, 22), 5, 4, "LoopBtn")
+	corner(LoopBtn, 5)
+	stroke(LoopBtn, C.BORDER, 1)
+
+	-- NEW: Send to Editor button
+	local EditBtn = mkbtn(Row3, "✎  EDIT", C.ORANGE_BG, C.ORANGE,
+		UDim2.fromOffset(58, 22), 5, 5, "EditBtn")
+	corner(EditBtn, 5)
+	stroke(EditBtn, C.ORANGE, 1)
+
+	entry.card     = Card
+	entry.countLbl = CountLbl
+	entry.argsLbl  = ArgsLbl
+	entry.blockBtn = BlockBtn
+	entry.looping  = false
+	entry.loopThread = nil
+
+	BlockBtn.MouseButton1Click:Connect(function()
+		entry.blocked = not entry.blocked
+		if entry.blocked then
+			BlockBtn.Text            = "✓  BLOCKED"
+			BlockBtn.TextColor3      = C.RED
+			BlockBtn.BackgroundColor3= C.RED_BG
+			stroke(BlockBtn, C.RED, 1)
+			Card.BackgroundColor3    = Color3.fromRGB(22, 14, 18)
+			stroke(Card, Color3.fromRGB(70,20,25), 1)
+		else
+			BlockBtn.Text            = "⊘  BLOCK"
+			BlockBtn.TextColor3      = C.DIM
+			BlockBtn.BackgroundColor3= C.CARD
+			stroke(BlockBtn, C.BORDER, 1)
+			Card.BackgroundColor3    = C.CARD
+			stroke(Card, C.BORDER, 1)
+		end
+		updateStats()
+	end)
+
+	local function doFire()
+		if not entry.remote or not entry.lastArgs then return end
+		local ok, err = pcall(function()
+			replayFlag = true
+			if isEvent then
+				entry.remote:FireServer(table.unpack(entry.lastArgs))
+			else
+				task.spawn(function()
+					entry.remote:InvokeServer(table.unpack(entry.lastArgs))
+				end)
+			end
+			replayFlag = false
+		end)
+		if not ok then
+			ArgsLbl.Text       = "⚠ fire failed: " .. tostring(err):sub(1, 40)
+			ArgsLbl.TextColor3 = C.RED
+		end
+	end
+
+	FireBtn.MouseButton1Click:Connect(doFire)
+
+	CopyBtn.MouseButton1Click:Connect(function()
+		local methodStr = isEvent and "FireServer" or "InvokeServer"
+		local argsStr   = serializeArgs(entry.lastArgs or {})
+		local line      = entry.name .. ":" .. methodStr .. "(" .. argsStr .. ")"
+		setclipboard(line)
+		CopyBtn.TextColor3 = C.ACCENT
+		CopyBtn.Text       = "✓  COPIED"
+		task.delay(1.2, function()
+			if CopyBtn and CopyBtn.Parent then
+				CopyBtn.TextColor3 = C.DIM
+				CopyBtn.Text       = "⎘  COPY"
+			end
+		end)
+	end)
+
+	-- Send to Editor: populate editor tab with this remote's data
+	EditBtn.MouseButton1Click:Connect(function()
+		RemotePathBox.Text = entry.name
+		if entry.lastArgs and #entry.lastArgs > 0 then
+			ArgsBox.Text = serializeArgs(entry.lastArgs)
+		else
+			ArgsBox.Text = ""
+		end
+		local typeStr = isEvent and "EVENT" or "FUNCTION"
+		SrcStatusLbl.Text       = "✓ " .. typeStr
+		SrcStatusLbl.TextColor3 = C.ACCENT
+		setEditorStatus("✓  Loaded from Logger: " .. shortName(entry.name), C.ORANGE, 3)
+		switchTab("editor")
+	end)
+
+	LoopBtn.MouseButton1Click:Connect(function()
+		entry.looping = not entry.looping
+		if entry.looping then
+			LoopBtn.Text            = "■  STOP"
+			LoopBtn.TextColor3      = C.YELLOW
+			LoopBtn.BackgroundColor3= Color3.fromRGB(40, 35, 10)
+			stroke(LoopBtn, C.YELLOW, 1)
+			entry.loopThread = task.spawn(function()
+				while entry.looping do
+					doFire()
+					task.wait(0.1)
+				end
+			end)
+		else
+			entry.looping    = false
+			LoopBtn.Text            = "↺  LOOP"
+			LoopBtn.TextColor3      = C.DIM
+			LoopBtn.BackgroundColor3= C.CARD
+			stroke(LoopBtn, C.BORDER, 1)
+		end
+	end)
+
+	return Card
+end
+
+-- ─────────────────────────────────────────────
+--  CLEAR HANDLER
+-- ─────────────────────────────────────────────
+ClearBtn.MouseButton1Click:Connect(function()
+	for _, e in ipairs(remoteList) do
+		e.looping = false
+		if e.card then e.card:Destroy() end
+	end
+	remoteMap  = {}
+	remoteList = {}
+	totalCalls = 0
+	updateStats()
+end)
+
+-- ─────────────────────────────────────────────
+--  DISCOVERY — SCAN + CARD BUILDER
+-- ─────────────────────────────────────────────
+local discoveredRemotes = {}
+
+local function scanRemotes()
+	discoveredRemotes = {}
+
+	local function recurse(inst)
+		local ok, children = pcall(function() return inst:GetChildren() end)
+		if not ok then return end
+		for _, child in ipairs(children) do
+			local t = child.ClassName
+			if t == "RemoteEvent" or t == "RemoteFunction" then
+				table.insert(discoveredRemotes, {
+					remote  = child,
+					name    = child:GetFullName(),
+					rtype   = t,
+				})
+			end
+			recurse(child)
+		end
+	end
+
+	local roots = {
+		game:GetService("ReplicatedStorage"),
+		game:GetService("ReplicatedFirst"),
+		game:GetService("Workspace"),
+		game:GetService("Players"),
+		game:GetService("StarterGui"),
+		game:GetService("StarterPack"),
+		game:GetService("StarterPlayer"),
+		game:GetService("Teams"),
+		game:GetService("SoundService"),
+		game:GetService("Chat"),
+	}
+	for _, root in ipairs(roots) do
+		pcall(recurse, root)
+	end
+end
+
+local function buildDiscCard(entry, order)
+	local isEvent = entry.rtype == "RemoteEvent"
+
+	local Card = mkframe(DiscScroll, C.CARD,
+		UDim2.new(1,0,0,72), nil, nil, 3, order, false, "DiscCard"
+	)
+	corner(Card, 7)
+	stroke(Card, C.BORDER, 1)
+	pad(Card, 7, 10, 7, 12)
+	vlist(Card, 5)
+
+	local Row1 = mkframe(Card, nil, UDim2.new(1,0,0,20), nil, nil, 4, 1)
+	hlist(Row1, 6, nil, Enum.VerticalAlignment.Center)
+
+	local badgeBg    = isEvent and C.BLUE_BG or Color3.fromRGB(38,22,65)
+	local badgeColor = isEvent and C.BLUE     or Color3.fromRGB(155,90,255)
+	local badgeText  = isEvent and "EVENT"    or "FUNC"
+	local Badge = mkframe(Row1, badgeBg, UDim2.fromOffset(isEvent and 44 or 36, 17), nil, nil, 5, 1)
+	corner(Badge, 4)
+	stroke(Badge, badgeColor, 1)
+	mklbl(Badge, badgeText, 9, badgeColor, true,
+		Enum.TextXAlignment.Center, UDim2.fromScale(1,1), nil, 6)
+
+	mklbl(Row1, shortName(entry.name), 12, C.TEXT, true,
+		Enum.TextXAlignment.Left, UDim2.new(1,-110,1,0), nil, 5, 2, true)
+
+	local Row2 = mkframe(Card, nil, UDim2.new(1,0,0,22), nil, nil, 4, 2)
+	hlist(Row2, 5, nil, Enum.VerticalAlignment.Center)
+
+	mklbl(Row2, entry.name, 10, C.DIM, false,
+		Enum.TextXAlignment.Left, UDim2.new(1,-180,1,0), nil, 5, 1, true)
+
+	local FireBtn = mkbtn(Row2, "▶  FIRE", Color3.fromRGB(14,35,22), C.ACCENT,
+		UDim2.fromOffset(52, 22), 5, 2, "FireBtn")
+	corner(FireBtn, 5)
+	stroke(FireBtn, C.ACCENT, 1)
+
+	local CopyBtn = mkbtn(Row2, "⎘  COPY", C.CARD, C.DIM,
+		UDim2.fromOffset(52, 22), 5, 3, "CopyBtn")
+	corner(CopyBtn, 5)
+	stroke(CopyBtn, C.BORDER, 1)
+
+	-- Send to Editor button
+	local EditBtn = mkbtn(Row2, "✎", C.ORANGE_BG, C.ORANGE,
+		UDim2.fromOffset(26, 22), 5, 4, "EditBtn")
+	corner(EditBtn, 5)
+	stroke(EditBtn, C.ORANGE, 1)
+
+	entry.statusLbl = mklbl(Card, "", 10, C.DIM, false,
+		Enum.TextXAlignment.Left, UDim2.new(1,0,0,0), nil, 5, 3, true)
+	entry.statusLbl.Size = UDim2.new(1,0,0,10)
+
+	local function doDiscFire()
+		replayFlag = true
+		local ok, res = pcall(function()
+			if isEvent then
+				entry.remote:FireServer()
+			else
+				task.spawn(function()
+					entry.remote:InvokeServer()
+				end)
+			end
+		end)
+		replayFlag = false
+		task.defer(function()
+			if not (entry.statusLbl and entry.statusLbl.Parent) then return end
+			if ok then
+				entry.statusLbl.Text      = "✓ fired"
+				entry.statusLbl.TextColor3= C.ACCENT
+			else
+				entry.statusLbl.Text      = "⚠ " .. tostring(res):sub(1,50)
+				entry.statusLbl.TextColor3= C.RED
+			end
+			task.delay(2.5, function()
+				if entry.statusLbl and entry.statusLbl.Parent then
+					entry.statusLbl.Text = ""
+				end
+			end)
+		end)
+	end
+
+	entry.doDiscFire = doDiscFire
+	FireBtn.MouseButton1Click:Connect(doDiscFire)
+
+	CopyBtn.MouseButton1Click:Connect(function()
+		local methodStr = isEvent and "FireServer" or "InvokeServer"
+		setclipboard(entry.name .. ":" .. methodStr .. "()")
+		CopyBtn.TextColor3 = C.ACCENT
+		CopyBtn.Text       = "✓ COPIED"
+		task.delay(1.2, function()
+			if CopyBtn and CopyBtn.Parent then
+				CopyBtn.TextColor3 = C.DIM
+				CopyBtn.Text       = "⎘  COPY"
+			end
+		end)
+	end)
+
+	EditBtn.MouseButton1Click:Connect(function()
+		RemotePathBox.Text      = entry.name
+		ArgsBox.Text            = ""
+		SrcStatusLbl.Text       = "✓ " .. (isEvent and "EVENT" or "FUNCTION")
+		SrcStatusLbl.TextColor3 = C.ACCENT
+		setEditorStatus("✓  Loaded from Discovery: " .. shortName(entry.name), C.ORANGE, 3)
+		switchTab("editor")
+	end)
+
+	return Card
+end
+
+local function populateDiscovery()
+	for _, c in ipairs(DiscScroll:GetChildren()) do
+		if c:IsA("Frame") then c:Destroy() end
+	end
+	scanRemotes()
+	DiscCountLbl.Text = #discoveredRemotes .. " found"
+	for i, entry in ipairs(discoveredRemotes) do
+		task.defer(function()
+			buildDiscCard(entry, i)
+		end)
+	end
+end
+
+ScanBtn.MouseButton1Click:Connect(function()
+	ScanBtn.Text      = "scanning..."
+	ScanBtn.TextColor3= C.DIM
+	task.defer(function()
+		populateDiscovery()
+		ScanBtn.Text      = "⟳  SCAN GAME"
+		ScanBtn.TextColor3= C.ACCENT
+	end)
+end)
+
+FireAllBtn.MouseButton1Click:Connect(function()
+	if #discoveredRemotes == 0 then
+		DiscCountLbl.Text = "scan first!"
+		task.delay(1.5, function() DiscCountLbl.Text = "0 found" end)
+		return
+	end
+
+	FireAllBtn.Text      = "firing..."
+	FireAllBtn.TextColor3= C.YELLOW
+
+	task.spawn(function()
+		local fired = 0
+		for _, entry in ipairs(discoveredRemotes) do
+			if entry.doDiscFire then
+				entry.doDiscFire()
+				fired += 1
+				task.wait(0.03)
+			end
+		end
+		task.defer(function()
+			FireAllBtn.Text      = "▶▶  FIRE ALL"
+			FireAllBtn.TextColor3= C.RED
+			DiscCountLbl.Text    = fired .. " fired!"
+			task.delay(2, function()
+				DiscCountLbl.Text = #discoveredRemotes .. " found"
+			end)
+		end)
+	end)
+end)
+
+-- ─────────────────────────────────────────────
+--  NAMECALL HOOK
+-- ─────────────────────────────────────────────
+-- ─────────────────────────────────────────────
+--  ANTILAG / ANTISPAM STATE
+-- ─────────────────────────────────────────────
+local antiSpamEnabled   = false
+local antiSpamInterval  = 0.1   -- min seconds between fires per remote
+local antiSpamLastFire  = {}    -- [remote] = tick()
+local antiSpamBlocked   = 0     -- total calls dropped this session
+
+local oldNamecall
+oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+	local method = getnamecallmethod()
+
+	if (method == "FireServer" or method == "InvokeServer")
+	and not replayFlag then
+		local args     = { ... }
+		local fullName = self:GetFullName()
+
+		if not remoteMap[self] then
+			local entry = {
+				remote   = self,
+				name     = fullName,
+				method   = method,
+				calls    = 0,
+				lastArgs = {},
+				blocked  = false,
+				card     = nil,
+			}
+			remoteMap[self]  = entry
+			table.insert(remoteList, entry)
+			task.defer(function()
+				buildCard(entry, #remoteList)
+				updateStats()
+			end)
+		end
+
+		local entry = remoteMap[self]
+		entry.calls    += 1
+		entry.lastArgs  = args
+		totalCalls     += 1
+
+		task.defer(function()
+			if entry.countLbl then
+				local color = entry.calls > 50 and C.RED
+					or entry.calls > 10 and C.YELLOW
+					or C.ACCENT
+				entry.countLbl.Text       = entry.calls .. "×"
+				entry.countLbl.TextColor3 = color
+			end
+			if entry.argsLbl then
+				entry.argsLbl.Text       = serializeArgs(args)
+				entry.argsLbl.TextColor3 = C.DIM
+			end
+			updateStats()
+		end)
+
+		if entry.blocked then
+			if method == "InvokeServer" then
+				return nil
+			else
+				return
+			end
+		end
+	end
+
+	return oldNamecall(self, ...)
+end)
+
+-- ─────────────────────────────────────────────
+print("[RemoteScanner v8] Loaded — Logger · Blocker · Replayer · Discovery · Editor · Grid Spray · Misc · AntiSpam active")
